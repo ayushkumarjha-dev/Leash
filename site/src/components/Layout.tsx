@@ -5,7 +5,7 @@ export type PageRoute = "/" | "/features" | "/guide" | "/download" | "/faq";
 export const WINDOWS_DOWNLOAD_URL =
   "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.0.0/LaptopControl-Setup.exe";
 export const ANDROID_DOWNLOAD_URL =
-  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v1.0.0/app-debug.apk";
+  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.0.0/Leash-Android.apk";
 
 export function LeashMark({ size = 28 }: { size?: number }) {
   return (

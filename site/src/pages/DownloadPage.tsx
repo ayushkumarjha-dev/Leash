@@ -1,8 +1,8 @@
 import { Download, Monitor, ShieldCheck, Smartphone } from "lucide-react";
 import { ANDROID_DOWNLOAD_URL, WINDOWS_DOWNLOAD_URL } from "../components/Layout";
 
-const WINDOWS_SHA256 = "EFAC10F6E5387604C48E5F447576865E0BEB09E09CE64E6BD7316B833E11693D";
-const ANDROID_SHA256 = "D57B6D6F0062C2F666806D2CADB3BD85E5B59ECB5C59049E19CE2F5D437E345B";
+const WINDOWS_SHA256 = "462496B50D4E96868C8D2264B1A3205195B5C54EAFBF30FC53EE1516500481F9";
+const ANDROID_SHA256 = "ECF0CF1168FE5F156D002694494E8FC7D079EB1CA8D48674D3A22BC58423F76E";
 
 export function DownloadPage() {
   return (
@@ -22,7 +22,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
-              <p className="text-xs text-[#5e5d59]">v2.0.0 · 15.47 MB · Windows 11 x64 (Tauri UI)</p>
+              <p className="text-xs text-[#5e5d59]">v2.0.0 · 21.13 MB · Windows 11 x64 (Native Rust UI + Service)</p>
             </div>
             <Monitor className="h-5 w-5 text-[#30302e]" />
           </div>
@@ -42,7 +42,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Android</h2>
-              <p className="text-xs text-[#5e5d59]">v2.0.0 · 40.97 MB · Android 9+ with Biometrics</p>
+              <p className="text-xs text-[#5e5d59]">v2.0.0 · 41.72 MB · Android 9+ with Biometrics</p>
             </div>
             <Smartphone className="h-5 w-5 text-[#30302e]" />
           </div>
