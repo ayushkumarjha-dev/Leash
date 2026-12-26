@@ -116,18 +116,17 @@ impl IpcClient {
         None
     }
 
-    fn auth_header() -> Result<String, String> {
-        let tok = Self::read_token()
-            .ok_or_else(|| "helper.token not found (start Leash Windows Service first)".to_string())?;
-        Ok(format!("Bearer {tok}"))
+    fn helper_token() -> Result<String, String> {
+        Self::read_token()
+            .ok_or_else(|| "helper.token not found (start Leash Windows Service first)".to_string())
     }
 
     pub fn fetch_state(&self) -> Result<HelperStateDto, String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         let resp = self
             .agent
             .get(&format!("{}/internal/state", self.base_url))
-            .set("Authorization", &auth)
+            .set("X-Helper-Token", &tok)
             .call()
             .map_err(|e| format!("service unreachable: {e}"))?;
         resp.into_json::<HelperStateDto>()
@@ -135,27 +134,27 @@ impl IpcClient {
     }
 
     pub fn refresh_pairing(&self) -> Result<(), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         self.agent
             .post(&format!("{}/internal/pairing/refresh", self.base_url))
-            .set("Authorization", &auth)
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::json!({}))
             .map_err(|e| format!("refresh QR failed: {e}"))?;
         Ok(())
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<(), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         self.agent
             .post(&format!("{}/internal/devices/{device_id}/revoke", self.base_url))
-            .set("Authorization", &auth)
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::json!({}))
             .map_err(|e| format!("revoke failed: {e}"))?;
         Ok(())
     }
 
     pub fn update_settings(&self, paused: Option<bool>, camera_enabled: Option<bool>) -> Result<(), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         let mut body = serde_json::Map::new();
         if let Some(p) = paused {
             body.insert("paused".into(), serde_json::Value::Bool(p));
@@ -165,17 +164,17 @@ impl IpcClient {
         }
         self.agent
             .post(&format!("{}/internal/settings", self.base_url))
-            .set("Authorization", &auth)
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::Value::Object(body))
             .map_err(|e| format!("settings update failed: {e}"))?;
         Ok(())
     }
 
     pub fn update_relay(&self, relay_url: &str, relay_token: &str) -> Result<(), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         self.agent
             .post(&format!("{}/internal/relay", self.base_url))
-            .set("Authorization", &auth)
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::json!({
                 "relay_url": relay_url,
                 "relay_token": relay_token,
@@ -185,11 +184,11 @@ impl IpcClient {
     }
 
     pub fn poll_pending_camera(&self) -> Result<(Option<PendingCaptureDto>, bool), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         let resp = self
             .agent
-            .get(&format!("{}/internal/camera-pending", self.base_url))
-            .set("Authorization", &auth)
+            .get(&format!("{}/internal/camera/pending", self.base_url))
+            .set("X-Helper-Token", &tok)
             .call()
             .map_err(|e| e.to_string())?;
         let parsed = resp
@@ -207,11 +206,11 @@ impl IpcClient {
         jpeg_bytes: &[u8],
     ) -> Result<(), String> {
         use base64::Engine;
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         self.agent
-            .post(&format!("{}/internal/camera-upload", self.base_url))
-            .set("Authorization", &auth)
+            .post(&format!("{}/internal/camera/upload", self.base_url))
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::json!({
                 "request_id": request_id,
                 "source": source,
@@ -224,10 +223,10 @@ impl IpcClient {
     }
 
     pub fn report_camera_failed(&self, request_id: &str, reason: &str) -> Result<(), String> {
-        let auth = Self::auth_header()?;
+        let tok = Self::helper_token()?;
         self.agent
-            .post(&format!("{}/internal/camera-failed", self.base_url))
-            .set("Authorization", &auth)
+            .post(&format!("{}/internal/camera/failed", self.base_url))
+            .set("X-Helper-Token", &tok)
             .send_json(serde_json::json!({
                 "request_id": request_id,
                 "reason": reason,
