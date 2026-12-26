@@ -1,0 +1,548 @@
+//! Authenticated loopback-only IPC server (`127.0.0.1:8444`) connecting
+//! `agent-service` to the signed-in `agent-helper` tray window.
+
+use crate::api::AppState;
+use crate::camera_queue::{CaptureOutcome, PendingCapture};
+use crate::photos::PhotoSource;
+use crate::power::ScheduledPower;
+use crate::relay::{RelayConfig, RelayManager};
+use crate::store::{ActivityEntry, PairedDevice};
+use crate::telemetry::TelemetrySample;
+use anyhow::{Context, Result};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::IpAddr;
+use std::path::Path as FsPath;
+
+pub const DEFAULT_IPC_PORT: u16 = 8444;
+
+#[derive(Clone)]
+pub struct IpcState {
+    pub app: AppState,
+    pub helper_token: String,
+    pub https_port: u16,
+    pub relay: Option<RelayManager>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HelperDeviceView {
+    pub device_id: String,
+    pub device_name: String,
+    pub paired_at: i64,
+    pub last_seen: i64,
+    pub key_preview: String,
+}
+
+impl From<PairedDevice> for HelperDeviceView {
+    fn from(d: PairedDevice) -> Self {
+        let preview = if d.public_key_spki_b64.len() > 14 {
+            format!(
+                "{}…{}",
+                &d.public_key_spki_b64[..6],
+                &d.public_key_spki_b64[d.public_key_spki_b64.len() - 6..]
+            )
+        } else {
+            d.public_key_spki_b64
+        };
+        Self {
+            device_id: d.device_id,
+            device_name: d.device_name,
+            paired_at: d.paired_at,
+            last_seen: d.last_seen,
+            key_preview: preview,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct HelperStateResponse {
+    pub laptop_name: String,
+    pub cert_fingerprint: String,
+    pub https_port: u16,
+    pub local_address: String,
+    pub tailscale_address: Option<String>,
+    pub relay_url: Option<String>,
+    pub paused: bool,
+    pub camera_enabled: bool,
+    pub qr_payload: String,
+    pub qr_expires_at: i64,
+    pub paired_devices: Vec<HelperDeviceView>,
+    pub scheduled_power: Option<ScheduledPower>,
+    pub recent_activity: Vec<ActivityEntry>,
+    pub telemetry: TelemetrySample,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RefreshPairingResponse {
+    pub qr_payload: String,
+    pub qr_expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub paused: Option<bool>,
+    pub camera_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadPhotoRequest {
+    pub request_id: Option<String>,
+    pub source: PhotoSource,
+    pub note: String,
+    pub notice_shown: bool,
+    pub image_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CameraFailedRequest {
+    pub request_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingCaptureResponse {
+    pub job: Option<PendingCapture>,
+    pub lock_screen: bool,
+}
+
+/// Generates a fresh per-run 256-bit helper token and writes it to `<data_dir>/helper.token`.
+pub fn create_helper_token(data_dir: &FsPath) -> Result<String> {
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let token = hex::encode(raw);
+    let token_path = data_dir.join("helper.token");
+    fs::write(&token_path, &token)
+        .with_context(|| format!("failed to write {}", token_path.display()))?;
+    Ok(token)
+}
+
+pub fn format_qr_payload(
+    laptop_name: &str,
+    token: &str,
+    cert_fingerprint: &str,
+    relay_url: Option<&str>,
+) -> String {
+    match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("lc://pair?host={laptop_name}&token={token}&fp={cert_fingerprint}&relay={r}"),
+        None => format!("lc://pair?host={laptop_name}&token={token}&fp={cert_fingerprint}"),
+    }
+}
+
+pub fn build_ipc_router(state: IpcState) -> Router {
+    Router::new()
+        .route("/internal/state", get(get_helper_state))
+        .route("/internal/pairing/refresh", post(refresh_pairing))
+        .route("/internal/devices/:id/revoke", post(revoke_device))
+        .route("/internal/settings", post(update_settings))
+        .route("/internal/relay", post(update_relay))
+        .route("/internal/camera/pending", get(get_pending_capture))
+        .route("/internal/camera/upload", post(upload_captured_photo))
+        .route("/internal/camera/failed", post(report_camera_failure))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_helper_token,
+        ))
+        .with_state(state)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn require_helper_token(
+    State(state): State<IpcState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers: &HeaderMap = req.headers();
+    let supplied = headers
+        .get("x-helper-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), state.helper_token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "code": "HELPER_AUTH_REQUIRED",
+                "message": "invalid or missing X-Helper-Token header"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn get_helper_state(State(state): State<IpcState>) -> Response {
+    let (token, expires_at) = match state.app.store.active_pairing_token() {
+        Ok(Some(pair)) => pair,
+        _ => match state.app.store.create_pairing_token() {
+            Ok(pair) => pair,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "code": "INTERNAL_ERROR",
+                        "message": "failed to load or generate pairing token"
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let paired_devices = state
+        .app
+        .store
+        .list_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(HelperDeviceView::from)
+        .collect();
+    let recent_activity = state.app.store.list_recent_activity(12).unwrap_or_default();
+    let (local_ip, tailscale_ip) = detect_addresses();
+    let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
+
+    let resp = HelperStateResponse {
+        laptop_name: state.app.laptop_name.clone(),
+        cert_fingerprint: state.app.cert_fingerprint.clone(),
+        https_port: state.https_port,
+        local_address: format!("{local_ip}:{}", state.https_port),
+        tailscale_address: tailscale_ip.map(|ip| format!("{ip}:{}", state.https_port)),
+        relay_url: relay_url.clone(),
+        paused: state.app.is_paused(),
+        camera_enabled: state.app.is_camera_enabled(),
+        qr_payload: format_qr_payload(
+            &state.app.laptop_name,
+            &token,
+            &state.app.cert_fingerprint,
+            relay_url.as_deref(),
+        ),
+        qr_expires_at: expires_at,
+        paired_devices,
+        scheduled_power: state.app.power.current_scheduled(),
+        recent_activity,
+        telemetry: state.app.telemetry.latest(),
+    };
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn refresh_pairing(State(state): State<IpcState>) -> Response {
+    match state.app.store.create_pairing_token() {
+        Ok((token, expires_at)) => {
+            let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
+            let _ = state.app.store.log_activity(
+                "Pairing QR refreshed",
+                "One-time token valid for 15 minutes",
+                false,
+            );
+            (
+                StatusCode::OK,
+                Json(RefreshPairingResponse {
+                    qr_payload: format_qr_payload(
+                        &state.app.laptop_name,
+                        &token,
+                        &state.app.cert_fingerprint,
+                        relay_url.as_deref(),
+                    ),
+                    qr_expires_at: expires_at,
+                }),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "code": "INTERNAL_ERROR",
+                "message": "failed to create pairing token"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_device(
+    State(state): State<IpcState>,
+    Path(device_id): Path<String>,
+) -> Response {
+    match state.app.store.revoke_device(&device_id) {
+        Ok(true) => {
+            let _ = state.app.store.log_activity(
+                "Phone access revoked",
+                &format!("Device {device_id} revoked from tray window"),
+                true,
+            );
+            (StatusCode::OK, Json(serde_json::json!({ "revoked": device_id }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "DEVICE_NOT_FOUND",
+                "message": format!("device {device_id} not found")
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "code": "INTERNAL_ERROR",
+                "message": "failed to revoke device"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_settings(
+    State(state): State<IpcState>,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> Response {
+    if let Some(paused) = req.paused {
+        state.app.set_paused(paused);
+        let _ = state.app.store.save_setting("paused", paused);
+        let title = if paused {
+            "Remote access paused"
+        } else {
+            "Remote access resumed"
+        };
+        let _ = state
+            .app
+            .store
+            .log_activity(title, "Updated from Windows tray window", paused);
+    }
+
+    if let Some(camera_enabled) = req.camera_enabled {
+        state.app.set_camera_enabled(camera_enabled);
+        let _ = state
+            .app
+            .store
+            .save_setting("camera_enabled", camera_enabled);
+        let title = if camera_enabled {
+            "Camera capture enabled"
+        } else {
+            "Camera capture disabled"
+        };
+        let _ = state
+            .app
+            .store
+            .log_activity(title, "Updated from Windows tray window", !camera_enabled);
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "paused": state.app.is_paused(),
+            "camera_enabled": state.app.is_camera_enabled()
+        })),
+    )
+        .into_response()
+}
+
+async fn get_pending_capture(State(state): State<IpcState>) -> Response {
+    let job = if state.app.is_camera_enabled() && !state.app.is_paused() {
+        state.app.camera_queue.take_next()
+    } else {
+        None
+    };
+    let lock_screen = if !state.app.is_paused() {
+        state.app.power.take_pending_helper_lock()
+    } else {
+        false
+    };
+    (
+        StatusCode::OK,
+        Json(PendingCaptureResponse { job, lock_screen }),
+    )
+        .into_response()
+}
+
+async fn upload_captured_photo(
+    State(state): State<IpcState>,
+    Json(req): Json<UploadPhotoRequest>,
+) -> Response {
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(req.image_base64.trim()) {
+        Ok(b) if !b.is_empty() && b.len() <= 5 * 1024 * 1024 => b,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "code": "INVALID_IMAGE",
+                    "message": "image_base64 must decode to 1 B..=5 MB"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match state
+        .app
+        .photos
+        .save_photo(req.source, &bytes, &req.note, req.notice_shown)
+    {
+        Ok(Some(meta)) => {
+            let title = if req.source == PhotoSource::WrongPassword {
+                "Wrong password photo captured"
+            } else {
+                "Manual photo captured"
+            };
+            let notice_label = if req.notice_shown {
+                "Notice shown on laptop"
+            } else {
+                "Notice pending"
+            };
+            let _ = state.app.store.log_activity(
+                title,
+                &format!("{} · {notice_label} (encrypted)", req.note),
+                req.source == PhotoSource::WrongPassword,
+            );
+            if let Some(id) = req.request_id.as_deref() {
+                state
+                    .app
+                    .camera_queue
+                    .complete(id, CaptureOutcome::Uploaded { photo_id: meta.id.clone() });
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "photo": meta }))).into_response()
+        }
+        Ok(None) => {
+            // Skipped due to Event ID 4625 30-second cooldown.
+            if let Some(id) = req.request_id.as_deref() {
+                state.app.camera_queue.complete(
+                    id,
+                    CaptureOutcome::Failed {
+                        reason: "skipped due to wrong-password cooldown".to_string(),
+                    },
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "skipped": true, "reason": "cooldown" })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if let Some(id) = req.request_id.as_deref() {
+                state.app.camera_queue.complete(
+                    id,
+                    CaptureOutcome::Failed {
+                        reason: err.to_string(),
+                    },
+                );
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "code": "INTERNAL_ERROR",
+                    "message": format!("failed to encrypt photo: {err}")
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn report_camera_failure(
+    State(state): State<IpcState>,
+    Json(req): Json<CameraFailedRequest>,
+) -> Response {
+    let _ = state
+        .app
+        .store
+        .log_activity("Camera capture failed", &req.reason, true);
+    state.app.camera_queue.complete(
+        &req.request_id,
+        CaptureOutcome::Failed {
+            reason: req.reason,
+        },
+    );
+    (StatusCode::OK, Json(serde_json::json!({ "recorded": true }))).into_response()
+}
+
+async fn update_relay(
+    State(state): State<IpcState>,
+    Json(cfg): Json<RelayConfig>,
+) -> Response {
+    let Some(relay) = &state.relay else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code":"RELAY_UNAVAILABLE","message":"relay manager not initialized"})),
+        )
+            .into_response();
+    };
+    match relay.save_and_connect(cfg) {
+        Ok(()) => {
+            let url = relay.current_url();
+            let _ = state.app.store.log_activity(
+                "Cloudflare relay updated",
+                url.as_deref().unwrap_or("Disabled"),
+                false,
+            );
+            (StatusCode::OK, Json(serde_json::json!({ "relay_url": url }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"code":"RELAY_SAVE_FAILED","message":err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// Best-effort discovery of the laptop's active LAN IP and Tailscale CGNAT IP (100.64.0.0/10).
+fn detect_addresses() -> (String, Option<String>) {
+    let mut local_ip: Option<String> = None;
+    let mut tailscale_ip: Option<String> = None;
+
+    // Fast UDP route trick for default outbound LAN IPv4 (sends zero packets).
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("192.0.2.1:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if is_tailscale_ipv4(v4) {
+                        tailscale_ip = Some(v4.to_string());
+                    } else if !v4.is_loopback() {
+                        local_ip = Some(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if tailscale_ip.is_none() {
+        if let Ok(out) = std::process::Command::new("tailscale")
+            .args(["ip", "-4"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    tailscale_ip = Some(first.to_string());
+                }
+            }
+        }
+    }
+
+    (local_ip.unwrap_or_else(|| "127.0.0.1".to_string()), tailscale_ip)
+}
+
+fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] >= 64 && octets[1] <= 127)
+}

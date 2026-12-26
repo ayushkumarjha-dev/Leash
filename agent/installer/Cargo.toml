@@ -1,0 +1,12 @@
+[package]
+name = "installer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "laptopcontrol-installer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29.1"
+egui = "0.29.1"

@@ -1,0 +1,44 @@
+# Android
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/*.keystore
+android/*.jks
+*.apk
+*.aab
+
+# Rust & Tauri
+**/target/
+*.pdb
+*.exe
+*.msi
+
+# Node / Vite / Frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+
+# Cloudflare Wrangler
+.wrangler/
+**/.wrangler/
+.dev.vars
+
+# Secrets, certs, databases & runtime state
+.env
+.env.*
+*.pem
+*.key
+*.db
+relay.json
+helper.token
+
+# OS / Editor / Logs
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
