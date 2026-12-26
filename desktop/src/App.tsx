@@ -3,7 +3,13 @@ import { SetupWizard } from "./components/SetupWizard";
 import { Dashboard } from "./components/Dashboard";
 
 export function App() {
-  const [view, setView] = useState<"wizard" | "dashboard">("wizard");
+  const params = new URLSearchParams(window.location.search);
+  const screenParam = params.get("screen");
+  const initialView: "wizard" | "dashboard" = screenParam === "dashboard" ? "dashboard" : "wizard";
+  const initialStage =
+    screenParam === "connecting" || screenParam === "qr" ? screenParam : "cloud";
+
+  const [view, setView] = useState<"wizard" | "dashboard">(initialView);
   const [connectionMode, setConnectionMode] = useState<"cloud" | "local">("cloud");
 
   return (
@@ -43,6 +49,7 @@ export function App() {
       <main className="mx-auto w-full max-w-5xl flex-1">
         {view === "wizard" ? (
           <SetupWizard
+            initialStage={initialStage}
             onComplete={(mode) => {
               setConnectionMode(mode);
               setView("dashboard");

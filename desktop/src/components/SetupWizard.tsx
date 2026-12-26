@@ -19,10 +19,12 @@ type WizardStage = "cloud" | "connecting" | "qr" | "approve" | "expired" | "offl
 
 export function SetupWizard({
   onComplete,
+  initialStage = "cloud",
 }: {
   onComplete: (mode: "cloud" | "local") => void;
+  initialStage?: WizardStage;
 }) {
-  const [stage, setStage] = useState<WizardStage>("cloud");
+  const [stage, setStage] = useState<WizardStage>(initialStage);
   const [relayUrl, setRelayUrl] = useState("https://leash-relay.example.workers.dev");
   const [relayToken, setRelayToken] = useState("");
   const [showToken, setShowToken] = useState(false);
