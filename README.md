@@ -84,9 +84,8 @@ sequenceDiagram
 Leash/
 ├── agent/                  # Rust workspace (Windows 11)
 │   ├── agent-service/      # 24/7 SCM service: Axum TLS, auth, power, telemetry, photos, relay
-│   ├── agent-helper/       # Session-1 tray helper: webcam capture, lock, notices
+│   ├── agent-helper/       # Native Rust (eframe) desktop app: Setup Wizard, Dashboard, tray, webcam
 │   └── installer/          # Standalone Windows 11 installer (UAC + SCM + firewall)
-├── desktop/                # Tauri v2 + React + TypeScript + Tailwind UI (mock stage)
 ├── android/                # Kotlin + Jetpack Compose Android app
 │   └── app/src/main/java/com/laptopcontrol/app/{data,network,security,ui}/
 ├── relay/                  # Cloudflare Worker + Durable Object WebSocket relay
