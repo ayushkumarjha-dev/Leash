@@ -561,6 +561,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([900.0, 600.0])
             .with_visible(!start_in_background)
+            .with_icon(std::sync::Arc::new(leash_window_icon()))
             .with_title("Leash"),
         ..Default::default()
     };
@@ -569,4 +570,33 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(LaptopControlApp::new(cc)))),
     )
+}
+
+fn leash_window_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let i = (y * size + x) * 4;
+            let is_l = (x >= 9 && x <= 13 && y >= 7 && y <= 24)
+                || (y >= 20 && y <= 24 && x >= 9 && x <= 23);
+            let is_dot = ((x as i32 - 22).pow(2) + (y as i32 - 10).pow(2)) <= 6;
+            if is_l || is_dot {
+                rgba[i] = 0xFA;
+                rgba[i + 1] = 0xF9;
+                rgba[i + 2] = 0xF5;
+                rgba[i + 3] = 0xFF;
+            } else {
+                rgba[i] = 0x14;
+                rgba[i + 1] = 0x14;
+                rgba[i + 2] = 0x13;
+                rgba[i + 3] = 0xFF;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
 }

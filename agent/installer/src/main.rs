@@ -6,16 +6,16 @@ use eframe::egui;
 use egui::{Color32, Margin, RichText, Rounding, Stroke, Vec2, Visuals};
 use std::sync::mpsc::{self, Receiver};
 
-const BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x14);
-const SURFACE: Color32 = Color32::from_rgb(0x14, 0x1B, 0x23);
-const RAISED: Color32 = Color32::from_rgb(0x1C, 0x25, 0x30);
-const OUTLINE: Color32 = Color32::from_rgb(0x28, 0x33, 0x41);
-const PRIMARY: Color32 = Color32::from_rgb(0x4D, 0xA3, 0xFF);
-const SUCCESS: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
-const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x6C);
-const DANGER_CONTAINER: Color32 = Color32::from_rgb(0x3D, 0x1A, 0x20);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xF8);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA8, 0xB7);
+const BG: Color32 = Color32::from_rgb(0xFA, 0xF9, 0xF5);
+const SURFACE: Color32 = Color32::from_rgb(0xF5, 0xF4, 0xED);
+const RAISED: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xDC);
+const OUTLINE: Color32 = Color32::from_rgb(0xDE, 0xDC, 0xD1);
+const PRIMARY: Color32 = Color32::from_rgb(0x14, 0x14, 0x13);
+const SUCCESS: Color32 = Color32::from_rgb(0x1F, 0x6E, 0x43);
+const DANGER: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
+const DANGER_CONTAINER: Color32 = Color32::from_rgb(0xF5, 0xE8, 0xE6);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(0x14, 0x14, 0x13);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x5E, 0x5D, 0x59);
 
 enum WorkerMsg {
     Log(String),
@@ -31,7 +31,7 @@ struct InstallerApp {
 
 impl InstallerApp {
     fn new(cc: &eframe::CreationContext<'_>, auto_install: bool, auto_uninstall: bool) -> Self {
-        let mut visuals = Visuals::dark();
+        let mut visuals = Visuals::light();
         visuals.panel_fill = BG;
         visuals.window_fill = SURFACE;
         visuals.override_text_color = Some(TEXT_PRIMARY);
@@ -39,7 +39,7 @@ impl InstallerApp {
 
         let mut app = Self {
             logs: vec![
-                "Ready to install LaptopControl (24/7 Windows Service + Tray App).".to_string(),
+                "Ready to install Leash (24/7 Windows Service + Native Desktop App).".to_string(),
             ],
             busy: false,
             status_ok: None,
@@ -114,13 +114,13 @@ impl eframe::App for InstallerApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(20.0)))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("LaptopControl Setup")
+                    RichText::new("Leash Setup")
                         .size(22.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("Installs 24/7 Windows Service + System Tray Helper in C:\\Program Files\\LaptopControl")
+                    RichText::new("Installs 24/7 Windows Service + Native Leash Desktop App in C:\\Program Files\\LaptopControl")
                         .size(12.0)
                         .color(TEXT_SECONDARY),
                 );
@@ -227,12 +227,42 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([460.0, 460.0])
             .with_resizable(false)
-            .with_title("LaptopControl Installer"),
+            .with_icon(std::sync::Arc::new(leash_window_icon()))
+            .with_title("Leash Installer"),
         ..Default::default()
     };
     eframe::run_native(
-        "LaptopControl Installer",
+        "Leash Installer",
         options,
         Box::new(move |cc| Ok(Box::new(InstallerApp::new(cc, cli_install, cli_uninstall)))),
     )
+}
+
+fn leash_window_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let i = (y * size + x) * 4;
+            let is_l = (x >= 9 && x <= 13 && y >= 7 && y <= 24)
+                || (y >= 20 && y <= 24 && x >= 9 && x <= 23);
+            let is_dot = ((x as i32 - 22).pow(2) + (y as i32 - 10).pow(2)) <= 6;
+            if is_l || is_dot {
+                rgba[i] = 0xFA;
+                rgba[i + 1] = 0xF9;
+                rgba[i + 2] = 0xF5;
+                rgba[i + 3] = 0xFF;
+            } else {
+                rgba[i] = 0x14;
+                rgba[i + 1] = 0x14;
+                rgba[i + 2] = 0x13;
+                rgba[i + 3] = 0xFF;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
 }
