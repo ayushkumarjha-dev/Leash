@@ -67,11 +67,17 @@ export function App() {
           </h1>
 
           <div className="flex flex-wrap gap-3 pt-2">
-            <a href="#download" className="leash-btn-primary w-full sm:w-auto">
+            <a
+              href="https://github.com/ayushkumarjha-dev/Leash/releases/latest/download/laptopcontrol-installer.exe"
+              className="leash-btn-primary w-full sm:w-auto"
+            >
               <Monitor className="h-4 w-4" />
               Download for Windows
             </a>
-            <a href="#download" className="leash-btn-secondary w-full sm:w-auto">
+            <a
+              href="https://github.com/ayushkumarjha-dev/Leash/releases/latest/download/app-debug.apk"
+              className="leash-btn-secondary w-full sm:w-auto"
+            >
               <Smartphone className="h-4 w-4" />
               Download for Android
             </a>
