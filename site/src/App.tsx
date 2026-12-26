@@ -172,7 +172,10 @@ export function App() {
               <div className="leash-mono-upper border-t border-[#dedcd1] pt-3 text-[11px] text-[#5e5d59] break-all">
                 SHA-256: {WINDOWS_SHA256}
               </div>
-              <a href="/downloads/laptopcontrol-installer.exe" download className="leash-btn-primary w-full">
+              <a
+                href="https://github.com/ayushkumarjha-dev/Leash/releases/latest/download/laptopcontrol-installer.exe"
+                className="leash-btn-primary w-full"
+              >
                 <Download className="h-4 w-4" />
                 Download for Windows
               </a>
@@ -189,7 +192,10 @@ export function App() {
               <div className="leash-mono-upper border-t border-[#dedcd1] pt-3 text-[11px] text-[#5e5d59] break-all">
                 SHA-256: {ANDROID_SHA256}
               </div>
-              <a href="/downloads/app-debug.apk" download className="leash-btn-secondary w-full">
+              <a
+                href="https://github.com/ayushkumarjha-dev/Leash/releases/latest/download/app-debug.apk"
+                className="leash-btn-secondary w-full"
+              >
                 <Download className="h-4 w-4" />
                 Download for Android
               </a>
