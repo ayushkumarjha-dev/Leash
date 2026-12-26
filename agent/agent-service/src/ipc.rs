@@ -5,7 +5,7 @@ use crate::api::AppState;
 use crate::camera_queue::{CaptureOutcome, PendingCapture};
 use crate::photos::PhotoSource;
 use crate::power::ScheduledPower;
-use crate::relay::{RelayConfig, RelayManager};
+use crate::relay::{probe_relay, RelayConfig, RelayManager};
 use crate::store::{ActivityEntry, PairedDevice};
 use crate::telemetry::TelemetrySample;
 use anyhow::{Context, Result};
@@ -36,6 +36,7 @@ pub struct IpcState {
 pub struct HelperDeviceView {
     pub device_id: String,
     pub device_name: String,
+    pub device_model: String,
     pub paired_at: i64,
     pub last_seen: i64,
     pub key_preview: String,
@@ -55,6 +56,7 @@ impl From<PairedDevice> for HelperDeviceView {
         Self {
             device_id: d.device_id,
             device_name: d.device_name,
+            device_model: d.device_model,
             paired_at: d.paired_at,
             last_seen: d.last_seen,
             key_preview: preview,
@@ -70,6 +72,14 @@ pub struct HelperStateResponse {
     pub local_address: String,
     pub tailscale_address: Option<String>,
     pub relay_url: Option<String>,
+    pub relay_status: String,
+    pub relay_error: Option<String>,
+    pub connection_type: String,
+    pub terms_accepted: bool,
+    pub pin_set: bool,
+    pub setup_complete: bool,
+    pub pin_failed_attempts: u32,
+    pub pin_locked_until: i64,
     pub paused: bool,
     pub camera_enabled: bool,
     pub qr_payload: String,
@@ -78,6 +88,18 @@ pub struct HelperStateResponse {
     pub scheduled_power: Option<ScheduledPower>,
     pub recent_activity: Vec<ActivityEntry>,
     pub telemetry: TelemetrySample,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetupRelayAndPinRequest {
+    pub relay_url: String,
+    pub relay_token: String,
+    pub pin: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyPinRequest {
+    pub pin: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +163,9 @@ pub fn format_qr_payload(
 pub fn build_ipc_router(state: IpcState) -> Router {
     Router::new()
         .route("/internal/state", get(get_helper_state))
+        .route("/internal/setup/terms", post(accept_terms))
+        .route("/internal/setup/relay-and-pin", post(setup_relay_and_pin))
+        .route("/internal/pin/verify", post(verify_pin))
         .route("/internal/pairing/refresh", post(refresh_pairing))
         .route("/internal/devices/:id/revoke", post(revoke_device))
         .route("/internal/settings", post(update_settings))
@@ -191,22 +216,150 @@ async fn require_helper_token(
     next.run(req).await
 }
 
+async fn accept_terms(State(state): State<IpcState>) -> Response {
+    match state.app.store.set_setting_str("terms_accepted", "1") {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "accepted": true }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "code": "INTERNAL_ERROR", "message": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn setup_relay_and_pin(
+    State(state): State<IpcState>,
+    Json(req): Json<SetupRelayAndPinRequest>,
+) -> Response {
+    if state.app.store.has_active_device().unwrap_or(false) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "ALREADY_PAIRED",
+                "message": "Setup is locked because a phone is already paired. Uninstall and reinstall Leash to change setup."
+            })),
+        )
+            .into_response();
+    }
+
+    let url = req.relay_url.trim().trim_end_matches('/');
+    let tok = req.relay_token.trim();
+    if url.is_empty() || !url.starts_with("https://") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "INVALID_RELAY_URL",
+                "message": "Enter a valid Cloudflare Worker URL starting with https://."
+            })),
+        )
+            .into_response();
+    }
+    if tok.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "INVALID_RELAY_TOKEN",
+                "message": "Enter your Cloudflare relay token."
+            })),
+        )
+            .into_response();
+    }
+    if req.pin.len() != 6 || !req.pin.bytes().all(|b| b.is_ascii_digit()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "INVALID_PIN",
+                "message": "PIN must be exactly 6 digits."
+            })),
+        )
+            .into_response();
+    }
+
+    // Verify relay reachability + token before saving anything.
+    if let Err(reason) = probe_relay(url, tok).await {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "code": "RELAY_CHECK_FAILED",
+                "message": reason
+            })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = state.app.store.set_pin(&req.pin) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "code": "PIN_SAVE_FAILED", "message": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    if let Some(relay) = &state.relay {
+        if let Err(err) = relay.save_and_connect(RelayConfig {
+            relay_url: url.to_string(),
+            relay_token: tok.to_string(),
+        }) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "code": "RELAY_SAVE_FAILED", "message": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    let _ = state.app.store.create_pairing_token();
+    let _ = state
+        .app
+        .store
+        .log_activity("Cloud relay verified & PIN set", url, false);
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn verify_pin(
+    State(state): State<IpcState>,
+    Json(req): Json<VerifyPinRequest>,
+) -> Response {
+    match state.app.store.verify_pin(&req.pin) {
+        Ok(res) => {
+            let status = if res.ok {
+                StatusCode::OK
+            } else if res.retry_after_secs > 0 && res.locked_until_unix > 0 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (status, Json(res)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "code": "PIN_ERROR", "message": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_helper_state(State(state): State<IpcState>) -> Response {
-    let (token, expires_at) = match state.app.store.active_pairing_token() {
-        Ok(Some(pair)) => pair,
-        _ => match state.app.store.create_pairing_token() {
-            Ok(pair) => pair,
-            Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "code": "INTERNAL_ERROR",
-                        "message": "failed to load or generate pairing token"
-                    })),
-                )
-                    .into_response();
-            }
-        },
+    let has_device = state.app.store.has_active_device().unwrap_or(false);
+    let (token, expires_at) = if has_device {
+        (String::new(), 0)
+    } else {
+        match state.app.store.active_pairing_token() {
+            Ok(Some(pair)) => pair,
+            _ => match state.app.store.create_pairing_token() {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "code": "INTERNAL_ERROR",
+                            "message": "failed to load or generate pairing token"
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+        }
     };
 
     let paired_devices = state
@@ -220,6 +373,25 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
     let recent_activity = state.app.store.list_recent_activity(12).unwrap_or_default();
     let (local_ip, tailscale_ip) = detect_addresses();
     let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
+    let relay_snap = state
+        .relay
+        .as_ref()
+        .map(|r| r.status())
+        .unwrap_or_else(|| crate::relay::RelayStatusSnapshot {
+            state: "idle".to_string(),
+            error: None,
+        });
+    let (pin_failed_attempts, pin_locked_until) = state.app.store.pin_lockout_state();
+    let qr_payload = if has_device {
+        String::new()
+    } else {
+        format_qr_payload(
+            &state.app.laptop_name,
+            &token,
+            &state.app.cert_fingerprint,
+            relay_url.as_deref(),
+        )
+    };
 
     let resp = HelperStateResponse {
         laptop_name: state.app.laptop_name.clone(),
@@ -227,15 +399,18 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
         https_port: state.https_port,
         local_address: format!("{local_ip}:{}", state.https_port),
         tailscale_address: tailscale_ip.map(|ip| format!("{ip}:{}", state.https_port)),
-        relay_url: relay_url.clone(),
+        relay_url,
+        relay_status: relay_snap.state,
+        relay_error: relay_snap.error,
+        connection_type: state.app.connection_type(),
+        terms_accepted: state.app.store.terms_accepted(),
+        pin_set: state.app.store.has_pin(),
+        setup_complete: state.app.store.setup_complete(),
+        pin_failed_attempts,
+        pin_locked_until,
         paused: state.app.is_paused(),
         camera_enabled: state.app.is_camera_enabled(),
-        qr_payload: format_qr_payload(
-            &state.app.laptop_name,
-            &token,
-            &state.app.cert_fingerprint,
-            relay_url.as_deref(),
-        ),
+        qr_payload,
         qr_expires_at: expires_at,
         paired_devices,
         scheduled_power: state.app.power.current_scheduled(),
@@ -246,12 +421,22 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
 }
 
 async fn refresh_pairing(State(state): State<IpcState>) -> Response {
+    if state.app.store.has_active_device().unwrap_or(false) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "ALREADY_PAIRED",
+                "message": "This laptop is already paired with one phone. Uninstall and reinstall Leash to pair a different phone."
+            })),
+        )
+            .into_response();
+    }
     match state.app.store.create_pairing_token() {
         Ok((token, expires_at)) => {
             let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
             let _ = state.app.store.log_activity(
-                "Pairing QR refreshed",
-                "One-time token valid for 15 minutes",
+                "Pairing QR rotated",
+                "One-time code valid for 60 seconds",
                 false,
             );
             (
@@ -280,35 +465,17 @@ async fn refresh_pairing(State(state): State<IpcState>) -> Response {
 }
 
 async fn revoke_device(
-    State(state): State<IpcState>,
-    Path(device_id): Path<String>,
+    State(_state): State<IpcState>,
+    Path(_device_id): Path<String>,
 ) -> Response {
-    match state.app.store.revoke_device(&device_id) {
-        Ok(true) => {
-            let _ = state.app.store.log_activity(
-                "Phone access revoked",
-                &format!("Device {device_id} revoked from tray window"),
-                true,
-            );
-            (StatusCode::OK, Json(serde_json::json!({ "revoked": device_id }))).into_response()
-        }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "code": "DEVICE_NOT_FOUND",
-                "message": format!("device {device_id} not found")
-            })),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "code": "INTERNAL_ERROR",
-                "message": "failed to revoke device"
-            })),
-        )
-            .into_response(),
-    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "code": "ONE_PHONE_ONLY",
+            "message": "Leash allows one paired phone. To change phones, uninstall and reinstall Leash on Windows."
+        })),
+    )
+        .into_response()
 }
 
 async fn update_settings(
@@ -479,6 +646,16 @@ async fn update_relay(
     State(state): State<IpcState>,
     Json(cfg): Json<RelayConfig>,
 ) -> Response {
+    if state.app.store.has_active_device().unwrap_or(false) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "ALREADY_PAIRED",
+                "message": "Relay settings are locked after pairing. Uninstall and reinstall Leash to change relay settings."
+            })),
+        )
+            .into_response();
+    }
     let Some(relay) = &state.relay else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

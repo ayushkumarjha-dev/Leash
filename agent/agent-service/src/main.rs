@@ -117,6 +117,7 @@ pub(crate) async fn run_server() -> Result<()> {
         photos,
         camera_queue,
         flags,
+        last_connection_type: std::sync::Arc::new(std::sync::Mutex::new("unknown".to_string())),
     };
     let _mdns = mdns::start_advertising(&name, port, &tls_identity.fingerprint_sha256);
     let app = build_router(state.clone());
@@ -176,6 +177,7 @@ mod tests {
             photos,
             camera_queue: CameraQueue::new(),
             flags: ServiceFlags::new(false, true),
+            last_connection_type: std::sync::Arc::new(std::sync::Mutex::new("unknown".to_string())),
         };
         (state, token)
     }
@@ -247,15 +249,34 @@ mod tests {
         let resp = app.clone().oneshot(pair_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 2. Reusing same token fails
+        // 2. Second pairing attempt fails with 409 ALREADY_PAIRED (even with a fresh token)
+        let (fresh_token, _) = store.create_pairing_token().unwrap();
+        let second_body = serde_json::json!({
+            "token": fresh_token,
+            "device_id": "phone-2",
+            "device_name": "Pixel 9",
+            "device_model": "Google Pixel 9",
+            "public_key_spki_b64": pub_b64
+        })
+        .to_string();
         let pair_req2 = Request::builder()
+            .method("POST")
+            .uri("/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(second_body))
+            .unwrap();
+        let resp2 = app.clone().oneshot(pair_req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
+
+        // 2b. Reusing the original token also fails with 409 ALREADY_PAIRED
+        let pair_req_reuse = Request::builder()
             .method("POST")
             .uri("/pair")
             .header("content-type", "application/json")
             .body(Body::from(pair_body))
             .unwrap();
-        let resp2 = app.clone().oneshot(pair_req2).await.unwrap();
-        assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+        let resp_reuse = app.clone().oneshot(pair_req_reuse).await.unwrap();
+        assert_eq!(resp_reuse.status(), StatusCode::CONFLICT);
 
         // 3. Valid signed GET /status succeeds
         let now = Utc::now().timestamp();
@@ -472,20 +493,124 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // 5. Revoke device via IPC -> subsequent signed request fails (401)
+        // 5. Revoke device via IPC is blocked (403 ONE_PHONE_ONLY); device stays paired.
         let rev_req = Request::builder()
             .method("POST")
             .uri("/internal/devices/phone-ipc/revoke")
             .header("x-helper-token", "secret-helper-token")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(ipc_app.clone().oneshot(rev_req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(ipc_app.clone().oneshot(rev_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Refreshing QR and updating relay are also blocked once paired (409 ALREADY_PAIRED).
+        let refresh_after = Request::builder()
+            .method("POST")
+            .uri("/internal/pairing/refresh")
+            .header("x-helper-token", "secret-helper-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(ipc_app.clone().oneshot(refresh_after).await.unwrap().status(), StatusCode::CONFLICT);
 
         let status_after = sign_request(&signing, "phone-ipc", "GET", "/status", now, "ipc-s1", b"");
         assert_eq!(
             api_app.clone().oneshot(status_after).await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
+            StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn qr_rotation_60s_invalidates_old_token() {
+        let (state, old_token) = test_state();
+        let (new_token, expires_at) = state.store.create_pairing_token().unwrap();
+        assert_ne!(old_token, new_token);
+        let ttl = expires_at - Utc::now().timestamp();
+        assert!(ttl > 0 && ttl <= 60, "QR TTL should be <= 60s, got {ttl}");
+
+        let app = build_router(state);
+        let (_, pub_b64) = make_keypair();
+        let stale_body = serde_json::json!({
+            "token": old_token,
+            "device_id": "phone-old",
+            "device_name": "TestPhone",
+            "device_model": "Test Model",
+            "public_key_spki_b64": pub_b64
+        })
+        .to_string();
+        let stale_req = Request::builder()
+            .method("POST")
+            .uri("/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(stale_body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(stale_req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        let valid_body = serde_json::json!({
+            "token": new_token,
+            "device_id": "phone-new",
+            "device_name": "TestPhone",
+            "device_model": "Test Model",
+            "public_key_spki_b64": pub_b64
+        })
+        .to_string();
+        let valid_req = Request::builder()
+            .method("POST")
+            .uri("/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(valid_body))
+            .unwrap();
+        assert_eq!(app.oneshot(valid_req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pin_argon2id_and_lockout_after_five_wrong_tries() {
+        let (state, _) = test_state();
+        state.store.set_pin("482913").unwrap();
+        assert!(state.store.has_pin());
+        let stored_hash = state.store.get_setting_str("pin_hash").unwrap().unwrap();
+        assert!(stored_hash.starts_with("$argon2"), "PIN must be Argon2 hashed");
+        assert!(!stored_hash.contains("482913"), "plaintext PIN must not be stored");
+
+        // Wrong attempts 1..=4 have no lockout delay
+        for attempt in 1..=4 {
+            let res = state.store.verify_pin("000000").unwrap();
+            assert!(!res.ok);
+            assert_eq!(res.failed_attempts, attempt);
+            assert_eq!(res.retry_after_secs, 0);
+        }
+
+        // 5th wrong attempt triggers 30s lockout
+        let fifth = state.store.verify_pin("000000").unwrap();
+        assert!(!fifth.ok);
+        assert_eq!(fifth.failed_attempts, 5);
+        assert!(fifth.retry_after_secs >= 29 && fifth.retry_after_secs <= 30);
+
+        // Even the right PIN is blocked while locked out; IPC returns 429
+        let ipc_app = build_ipc_router(IpcState {
+            app: state.clone(),
+            helper_token: "tok".to_string(),
+            https_port: 8443,
+            relay: None,
+        });
+        let resp = ipc_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/pin/verify")
+                    .header("x-helper-token", "tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(br#"{"pin":"482913"}"#.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Reset lockout clock to verify correct PIN succeeds and clears counter
+        state.store.set_setting_str("pin_locked_until", "0").unwrap();
+        let ok = state.store.verify_pin("482913").unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.failed_attempts, 0);
+        assert_eq!(ok.retry_after_secs, 0);
     }
 
     #[test]

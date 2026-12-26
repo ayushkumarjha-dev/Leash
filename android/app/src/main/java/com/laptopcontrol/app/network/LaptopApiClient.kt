@@ -11,8 +11,14 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.UUID
 
+class ApiHttpException(
+    val statusCode: Int,
+    val errorCode: String,
+    override val message: String,
+) : Exception(message)
+
 /**
- * Signed HTTPS & WebSocket client matching the LaptopControl agent-service contract.
+ * Signed HTTPS & WebSocket client matching the Leash agent-service contract.
  */
 class LaptopApiClient(
     private val baseUrl: String,
@@ -21,11 +27,17 @@ class LaptopApiClient(
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun pair(token: String, deviceName: String, publicKeySpkiB64: String): Result<String> = runCatching {
+    fun pair(
+        token: String,
+        deviceName: String,
+        deviceModel: String,
+        publicKeySpkiB64: String,
+    ): Result<String> = runCatching {
         val body = JSONObject()
             .put("token", token)
             .put("device_id", deviceId)
             .put("device_name", deviceName)
+            .put("device_model", deviceModel)
             .put("public_key_spki_b64", publicKeySpkiB64)
             .toString()
         val req = Request.Builder()
@@ -34,7 +46,7 @@ class LaptopApiClient(
             .build()
         client.newCall(req).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: $text")
+            if (!resp.isSuccessful) throw parseHttpError(resp.code, text)
             text
         }
     }
@@ -64,7 +76,7 @@ class LaptopApiClient(
         val req = signedRequestBuilder("GET", path, ByteArray(0)).get().build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                error("HTTP ${resp.code}: ${resp.body?.string().orEmpty()}")
+                throw parseHttpError(resp.code, resp.body?.string().orEmpty())
             }
             resp.body?.bytes() ?: error("Empty photo payload")
         }
@@ -110,9 +122,18 @@ class LaptopApiClient(
 
         client.newCall(builder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: $text")
+            if (!resp.isSuccessful) throw parseHttpError(resp.code, text)
             text
         }
+    }
+
+    private fun parseHttpError(statusCode: Int, rawBody: String): ApiHttpException {
+        val json = runCatching { JSONObject(rawBody) }.getOrNull()
+        val code = json?.optString("code").orEmpty()
+        val msg = json?.optString("message").orEmpty().ifBlank {
+            rawBody.ifBlank { "HTTP $statusCode" }
+        }
+        return ApiHttpException(statusCode = statusCode, errorCode = code, message = msg)
     }
 
     private fun signedRequestBuilder(method: String, path: String, bodyBytes: ByteArray): Request.Builder {

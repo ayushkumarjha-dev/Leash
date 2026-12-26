@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,239 +16,179 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fingerprint
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.laptopcontrol.app.ui.components.LaptopLogo
 import com.laptopcontrol.app.ui.model.UnlockState
-import com.laptopcontrol.app.ui.theme.LaptopTheme
-import com.laptopcontrol.app.ui.theme.Spacing
+import com.laptopcontrol.app.ui.theme.LeashCanvas
+import com.laptopcontrol.app.ui.theme.LeashCardOat
+import com.laptopcontrol.app.ui.theme.LeashHairline
+import com.laptopcontrol.app.ui.theme.LeashInk
+import com.laptopcontrol.app.ui.theme.LeashMuted
+import com.laptopcontrol.app.ui.theme.LeashStrongSurface
+import com.laptopcontrol.app.ui.theme.StatusRed
 
+/**
+ * Later-launch lock screen: shows ONLY the fingerprint prompt.
+ * Never reveals laptop name, telemetry, or any protected data before verification.
+ */
 @Composable
 fun UnlockScreen(
-    laptopName: String,
-    actionLabel: String = "Unlock LaptopControl",
     onUnlocked: () -> Unit,
     onRequestSystemBiometric: ((onResult: (UnlockState) -> Unit) -> Unit)? = null,
-    onBackToWelcome: (() -> Unit)? = null,
     initialState: UnlockState = UnlockState.Ready,
     modifier: Modifier = Modifier,
 ) {
     var state by remember { mutableStateOf(initialState) }
-    val ext = LaptopTheme.colors
+    var autoTriggered by remember { mutableStateOf(false) }
 
-    val iconTint = when (state) {
-        UnlockState.Failed, UnlockState.LockedOut -> ext.danger
-        UnlockState.Cancelled -> ext.warning
-        UnlockState.Success -> ext.success
-        else -> MaterialTheme.colorScheme.primary
+    fun triggerUnlock() {
+        val trigger = onRequestSystemBiometric
+        if (trigger == null) {
+            state = UnlockState.Success
+            onUnlocked()
+            return
+        }
+        state = UnlockState.Authenticating
+        trigger { result ->
+            state = result
+            if (result == UnlockState.Success) {
+                onUnlocked()
+            }
+        }
     }
-    val iconContainer = when (state) {
-        UnlockState.Failed, UnlockState.LockedOut -> ext.dangerContainer
-        UnlockState.Cancelled -> ext.warningContainer
-        UnlockState.Success -> ext.successContainer
-        else -> MaterialTheme.colorScheme.primaryContainer
+
+    LaunchedEffect(Unit) {
+        if (!autoTriggered && onRequestSystemBiometric != null) {
+            autoTriggered = true
+            triggerUnlock()
+        }
     }
-    val statusIcon = when (state) {
-        UnlockState.Failed, UnlockState.LockedOut -> Icons.Outlined.ErrorOutline
-        UnlockState.Cancelled -> Icons.Outlined.Lock
-        UnlockState.Success -> Icons.Outlined.CheckCircle
-        else -> Icons.Outlined.Fingerprint
-    }
-    val statusTitle = when (state) {
-        UnlockState.Ready -> "Verify with fingerprint"
-        UnlockState.Authenticating -> "Waiting for fingerprint…"
-        UnlockState.Failed -> "Fingerprint not recognized"
-        UnlockState.LockedOut -> "Too many attempts"
-        UnlockState.Cancelled -> "Verification cancelled"
-        UnlockState.Success -> "Verified"
-    }
-    val statusMessage = when (state) {
-        UnlockState.Ready -> "Confirm your identity to access $laptopName. Your Keystore signing key stays on this device."
-        UnlockState.Authenticating -> "Touch the fingerprint sensor to continue."
-        UnlockState.Failed -> "Try again or use your device screen lock PIN."
-        UnlockState.LockedOut -> "Biometrics are temporarily locked. Use your phone's screen PIN or wait 30 seconds."
-        UnlockState.Cancelled -> "No command was sent to $laptopName."
-        UnlockState.Success -> "Signing key unlocked for 30 seconds."
-    }
+
+    val isError = state == UnlockState.Failed || state == UnlockState.LockedOut
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Transparent)
-            .padding(horizontal = Spacing.screenPadding, vertical = 32.dp),
+            .background(LeashCanvas)
+            .padding(horizontal = 24.dp, vertical = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(LeashInk),
+            contentAlignment = Alignment.Center,
         ) {
-            LaptopLogo(size = 64.dp)
             Text(
-                text = "LaptopControl",
-                style = MaterialTheme.typography.headlineSmall,
-                color = ext.textPrimary,
-            )
-            Text(
-                text = actionLabel,
-                style = MaterialTheme.typography.bodyMedium,
-                color = ext.textSecondary,
+                text = "L",
+                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                color = LeashCanvas,
             )
         }
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "Leash",
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+            color = LeashInk,
+        )
+
+        Spacer(modifier = Modifier.height(32.dp))
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(Spacing.cardCorner))
-                .background(ext.glassFill)
-                .border(1.dp, ext.outlineSubtle, RoundedCornerShape(Spacing.cardCorner))
+                .clip(RoundedCornerShape(16.dp))
+                .background(LeashCardOat)
+                .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(80.dp)
+                    .size(72.dp)
                     .clip(CircleShape)
-                    .background(iconContainer),
+                    .background(LeashStrongSurface),
                 contentAlignment = Alignment.Center,
             ) {
                 if (state == UnlockState.Authenticating) {
                     CircularProgressIndicator(
-                        color = iconTint,
+                        color = LeashInk,
                         strokeWidth = 3.dp,
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(34.dp),
                     )
                 } else {
                     Icon(
-                        imageVector = statusIcon,
-                        contentDescription = statusTitle,
-                        tint = iconTint,
-                        modifier = Modifier.size(40.dp),
+                        imageVector = if (isError) Icons.Outlined.ErrorOutline else Icons.Outlined.Fingerprint,
+                        contentDescription = "Unlock with fingerprint",
+                        tint = if (isError) StatusRed else LeashInk,
+                        modifier = Modifier.size(36.dp),
                     )
                 }
             }
 
             Text(
-                text = statusTitle,
+                text = when (state) {
+                    UnlockState.Authenticating -> "Waiting for fingerprint…"
+                    UnlockState.Failed -> "Fingerprint not recognized"
+                    UnlockState.LockedOut -> "Too many attempts"
+                    UnlockState.Cancelled -> "Verification cancelled"
+                    else -> "Unlock Leash"
+                },
                 style = MaterialTheme.typography.titleLarge,
-                color = ext.textPrimary,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = statusMessage,
-                style = MaterialTheme.typography.bodyMedium,
-                color = ext.textSecondary,
+                color = LeashInk,
                 textAlign = TextAlign.Center,
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = when (state) {
+                    UnlockState.LockedOut -> "Wait 30 seconds or use your phone screen lock."
+                    UnlockState.Cancelled -> "Use your fingerprint or phone screen lock to continue."
+                    UnlockState.Failed -> "Try again to unlock."
+                    else -> "Use your fingerprint or phone screen lock."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = LeashMuted,
+                textAlign = TextAlign.Center,
+            )
 
             Button(
-                onClick = {
-                    val trigger = onRequestSystemBiometric
-                    if (trigger != null) {
-                        state = UnlockState.Authenticating
-                        trigger { result ->
-                            state = result
-                            if (result == UnlockState.Success) {
-                                onUnlocked()
-                            }
-                        }
-                    } else {
-                        state = UnlockState.Success
-                        onUnlocked()
-                    }
-                },
+                onClick = { triggerUnlock() },
+                enabled = state != UnlockState.Authenticating,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(Spacing.buttonCorner),
+                    .heightIn(min = 50.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = LeashInk,
+                    contentColor = LeashCanvas,
+                    disabledContainerColor = LeashInk.copy(alpha = 0.45f),
+                    disabledContentColor = LeashCanvas,
+                ),
             ) {
                 Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(if (state == UnlockState.Failed) "Try fingerprint again" else "Use fingerprint")
-            }
-
-            OutlinedButton(
-                onClick = {
-                    val trigger = onRequestSystemBiometric
-                    if (trigger != null) {
-                        state = UnlockState.Authenticating
-                        trigger { result ->
-                            state = result
-                            if (result == UnlockState.Success) {
-                                onUnlocked()
-                            }
-                        }
-                    } else {
-                        onUnlocked()
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(Spacing.buttonCorner),
-            ) {
-                Icon(Icons.Outlined.Pin, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Use device screen PIN")
-            }
-
-            // Mock state triggers for Phase 1 preview review
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TextButton(
-                    onClick = { state = UnlockState.Failed },
-                    modifier = Modifier.weight(1f).heightIn(min = Spacing.minTouchTarget),
-                ) { Text("Fail", style = MaterialTheme.typography.labelMedium) }
-                TextButton(
-                    onClick = { state = UnlockState.LockedOut },
-                    modifier = Modifier.weight(1f).heightIn(min = Spacing.minTouchTarget),
-                ) { Text("Lockout", style = MaterialTheme.typography.labelMedium) }
-                TextButton(
-                    onClick = { state = UnlockState.Cancelled },
-                    modifier = Modifier.weight(1f).heightIn(min = Spacing.minTouchTarget),
-                ) { Text("Cancel", style = MaterialTheme.typography.labelMedium) }
-            }
-        }
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "Fingerprint data never leaves your phone",
-                style = MaterialTheme.typography.bodySmall,
-                color = ext.textTertiary,
-            )
-            if (onBackToWelcome != null) {
-                TextButton(
-                    onClick = onBackToWelcome,
-                    modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
-                ) {
-                    Text("Preview pairing flow")
-                }
+                Text(if (isError || state == UnlockState.Cancelled) "Try again" else "Unlock")
             }
         }
     }

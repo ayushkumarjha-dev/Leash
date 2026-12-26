@@ -12,7 +12,7 @@ enum class ScreenDataMode(val label: String) {
 
 enum class ConnectionType(val label: String) {
     Local("Local Wi-Fi"),
-    Remote("Tailscale"),
+    Remote("Cloud relay"),
 }
 
 enum class PowerAction(
@@ -57,6 +57,19 @@ enum class PowerAction(
     ),
 }
 
+enum class ActionStatus {
+    Idle,
+    Sending,
+    Done,
+    Failed,
+}
+
+@Immutable
+data class PowerActionFeedback(
+    val status: ActionStatus = ActionStatus.Idle,
+    val error: String? = null,
+)
+
 enum class HistoryRange(val label: String, val points: Int) {
     OneMin("1 min", 30),
     FiveMin("5 min", 45),
@@ -84,11 +97,13 @@ enum class UnlockState {
 }
 
 enum class PairingStep {
-    Intro,
-    Permission,
+    DeviceInfo,
     Scanning,
+    Fingerprint,
     Connecting,
     Success,
+    Expired,
+    AlreadyPaired,
     Error,
 }
 
@@ -133,7 +148,9 @@ data class CapturedPhoto(
     val source: PhotoSource,
     val cameraStatusNote: String,
     val sizeLabel: String,
+    val createdAtUnix: Long = 0L,
     val isSaved: Boolean = false,
+    val pendingDelete: Boolean = false,
 )
 
 @Immutable
@@ -149,15 +166,17 @@ data class ActivityLogEntry(
 data class MainUiState(
     val dataMode: ScreenDataMode = ScreenDataMode.Loading,
     val isLivePaired: Boolean = false,
+    val isCachedData: Boolean = false,
+    val cachedAtLabel: String? = null,
     val laptop: LaptopStatus = LaptopStatus(
-        name = "Not paired",
+        name = "Laptop",
         model = "Windows 11",
         isOnline = false,
         connectionType = ConnectionType.Local,
         lastSeenLabel = "Never",
         osVersion = "Windows 11",
         uptimeLabel = "—",
-        localAddress = "127.0.0.1:8443",
+        localAddress = "",
         tailscaleAddress = "",
         cpuPercent = 0f,
         ramPercent = 0f,
@@ -169,15 +188,21 @@ data class MainUiState(
     ),
     val liveHistory: MetricSeries? = null,
     val timedPower: TimedPowerState? = null,
+    val powerFeedback: Map<PowerAction, PowerActionFeedback> = emptyMap(),
     val sensorTemperatureAvailable: Boolean = false,
     val selectedRange: HistoryRange = HistoryRange.FiveMin,
     val photoFilter: PhotoFilter = PhotoFilter.All,
     val photos: List<CapturedPhoto> = emptyList(),
+    val isLoadingPhotos: Boolean = false,
+    val photosError: String? = null,
+    val pendingDeleteIds: Set<String> = emptySet(),
     val activityLog: List<ActivityLogEntry> = emptyList(),
     val notificationsEnabled: Boolean = true,
     val wrongPasswordAlertEnabled: Boolean = true,
     val photoRetentionDays: Int = 14,
     val isCapturingPhoto: Boolean = false,
+    val captureProgressMessage: String? = null,
+    val lastCaptureError: String? = null,
     val needsBiometricReauth: Boolean = false,
     val lastFeedbackMessage: String? = null,
 )

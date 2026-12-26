@@ -19,7 +19,7 @@ use p256::ecdsa::VerifyingKey;
 use p256::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct ServiceFlags {
@@ -46,9 +46,27 @@ pub struct AppState {
     pub photos: PhotoStore,
     pub camera_queue: CameraQueue,
     pub flags: ServiceFlags,
+    pub last_connection_type: Arc<Mutex<String>>,
 }
 
 impl AppState {
+    pub fn record_connection_type(&self, headers: &HeaderMap) {
+        let kind = if headers.contains_key("x-via-relay") {
+            "cloud"
+        } else {
+            "local"
+        };
+        if let Ok(mut g) = self.last_connection_type.lock() {
+            *g = kind.to_string();
+        }
+    }
+
+    pub fn connection_type(&self) -> String {
+        self.last_connection_type
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string())
+    }
     pub fn is_paused(&self) -> bool {
         self.flags.paused.load(Ordering::Relaxed)
     }
@@ -88,6 +106,8 @@ pub struct PairRequest {
     pub token: String,
     pub device_id: String,
     pub device_name: String,
+    #[serde(default)]
+    pub device_model: String,
     pub public_key_spki_b64: String,
 }
 
@@ -142,6 +162,7 @@ async fn get_health() -> Json<serde_json::Value> {
 
 async fn post_pair(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<PairRequest>,
 ) -> Response {
     if state.is_paused() {
@@ -181,56 +202,52 @@ async fn post_pair(
         );
     }
 
-    let consumed = match state.store.consume_pairing_token(req.token.trim()) {
-        Ok(ok) => ok,
-        Err(_) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                "failed to verify pairing token",
-            );
-        }
+    let model = if req.device_model.trim().is_empty() {
+        req.device_name.trim()
+    } else {
+        req.device_model.trim()
     };
 
-    if !consumed {
-        return json_error(
+    match state.store.pair_single_device(
+        req.token.trim(),
+        req.device_id.trim(),
+        req.device_name.trim(),
+        model,
+        req.public_key_spki_b64.trim(),
+    ) {
+        Ok(Ok(())) => {
+            state.record_connection_type(&headers);
+            let _ = state.store.log_activity(
+                "Device paired",
+                &format!("Paired {} ({})", req.device_name.trim(), model),
+                false,
+            );
+            (
+                StatusCode::OK,
+                Json(PairResponse {
+                    laptop_name: state.laptop_name,
+                    cert_fingerprint: state.cert_fingerprint,
+                    paired: true,
+                }),
+            )
+                .into_response()
+        }
+        Ok(Err("ALREADY_PAIRED")) => json_error(
+            StatusCode::CONFLICT,
+            "ALREADY_PAIRED",
+            "This laptop is already paired with another phone. Uninstall and reinstall Leash on Windows to change phones.",
+        ),
+        Ok(Err(_)) => json_error(
             StatusCode::UNAUTHORIZED,
             "PAIR_TOKEN_INVALID",
             "pairing token is expired, invalid, or already used",
-        );
-    }
-
-    if state
-        .store
-        .upsert_device(
-            req.device_id.trim(),
-            req.device_name.trim(),
-            req.public_key_spki_b64.trim(),
-        )
-        .is_err()
-    {
-        return json_error(
+        ),
+        Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
-            "failed to store paired device",
-        );
+            "failed to complete pairing",
+        ),
     }
-
-    let _ = state.store.log_activity(
-        "Device paired",
-        &format!("Paired {} ({})", req.device_name.trim(), req.device_id.trim()),
-        false,
-    );
-
-    (
-        StatusCode::OK,
-        Json(PairResponse {
-            laptop_name: state.laptop_name,
-            cert_fingerprint: state.cert_fingerprint,
-            paired: true,
-        }),
-    )
-        .into_response()
 }
 
 async fn require_signed_request(
@@ -256,6 +273,7 @@ async fn require_signed_request(
 
     match auth::verify_request(&state.store, &method, &path, &headers, &bytes) {
         Ok(_device_id) => {
+            state.record_connection_type(&headers);
             let rebuilt = Request::from_parts(parts, axum::body::Body::from(bytes));
             next.run(rebuilt).await
         }

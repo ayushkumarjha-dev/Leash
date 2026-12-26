@@ -16,6 +16,7 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
+argon2 = "0.5"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 tracing = "0.1"

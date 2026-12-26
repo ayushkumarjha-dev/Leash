@@ -73,7 +73,7 @@ $t = $env:LC_TOAST_TITLE
 $b = $env:LC_TOAST_BODY
 $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('LaptopControl').Show($toast)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Leash.Desktop').Show($toast)
 "#;
             let _ = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
@@ -86,6 +86,28 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
     {
         let _ = (title, body);
     }
+}
+
+pub fn reduced_motion_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn SystemParametersInfoW(
+                ui_action: u32,
+                ui_param: u32,
+                pv_param: *mut i32,
+                f_win_ini: u32,
+            ) -> i32;
+        }
+        let mut enabled: i32 = 1;
+        unsafe {
+            // SPI_GETCLIENTAREAANIMATION = 0x1042
+            if SystemParametersInfoW(0x1042, 0, &mut enabled, 0) != 0 {
+                return enabled == 0;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "windows")]

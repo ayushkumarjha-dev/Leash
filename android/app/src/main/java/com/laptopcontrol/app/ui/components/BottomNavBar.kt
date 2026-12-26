@@ -42,7 +42,7 @@ enum class MainTab(
     val icon: ImageVector,
     val selectedIcon: ImageVector,
 ) {
-    Home("home", "Home", Icons.Outlined.Home, Icons.Rounded.Home),
+    Home("home", "Dashboard", Icons.Outlined.Home, Icons.Rounded.Home),
     Performance("performance", "Performance", Icons.Outlined.Speed, Icons.Rounded.Speed),
     Camera("camera", "Camera", Icons.Outlined.PhotoCamera, Icons.Rounded.PhotoCamera),
     Settings("settings", "Settings", Icons.Outlined.Settings, Icons.Rounded.Settings),

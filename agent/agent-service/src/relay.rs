@@ -1,6 +1,5 @@
 //! Outbound WebSocket relay client connecting `agent-service` to a Cloudflare Worker
-//! (`wss://<worker>/relay/agent`) so Android can reach the laptop from anywhere
-//! without Tailscale or router port forwarding.
+//! (`wss://<worker>/relay/agent`) with live status reporting and pre-save verification.
 
 use crate::telemetry::TelemetryHub;
 use axum::body::Body;
@@ -26,12 +25,19 @@ pub struct RelayConfig {
     pub relay_token: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayStatusSnapshot {
+    pub state: String, // "idle" | "connecting" | "connected" | "offline"
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct RelayManager {
     data_dir: PathBuf,
     router: Router,
     telemetry: TelemetryHub,
     inner: Arc<Mutex<(Option<String>, Option<JoinHandle<()>>)>>,
+    status: Arc<Mutex<RelayStatusSnapshot>>,
 }
 
 impl RelayManager {
@@ -41,6 +47,10 @@ impl RelayManager {
             router,
             telemetry,
             inner: Arc::new(Mutex::new((None, None))),
+            status: Arc::new(Mutex::new(RelayStatusSnapshot {
+                state: "idle".to_string(),
+                error: None,
+            })),
         };
         if let Some(cfg) = load_relay_config(&data_dir) {
             mgr.apply_config(cfg);
@@ -50,6 +60,10 @@ impl RelayManager {
 
     pub fn current_url(&self) -> Option<String> {
         self.inner.lock().expect("relay lock poisoned").0.clone()
+    }
+
+    pub fn status(&self) -> RelayStatusSnapshot {
+        self.status.lock().expect("relay status lock poisoned").clone()
     }
 
     pub fn save_and_connect(&self, cfg: RelayConfig) -> anyhow::Result<()> {
@@ -62,6 +76,10 @@ impl RelayManager {
                 handle.abort();
             }
             guard.0 = None;
+            *self.status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+                state: "idle".to_string(),
+                error: None,
+            };
             return Ok(());
         }
 
@@ -82,9 +100,56 @@ impl RelayManager {
         }
         let url_copy = cfg.relay_url.clone();
         info!("Cloudflare Worker relay configured: {url_copy}");
-        let handle = spawn_relay_client(cfg, self.router.clone(), self.telemetry.clone());
+        *self.status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+            state: "connecting".to_string(),
+            error: None,
+        };
+        let handle = spawn_relay_client(
+            cfg,
+            self.router.clone(),
+            self.telemetry.clone(),
+            self.status.clone(),
+        );
         guard.0 = Some(url_copy);
         guard.1 = Some(handle);
+    }
+}
+
+/// Real pre-save connectivity & token verification against the Cloudflare Worker relay.
+pub async fn probe_relay(relay_url: &str, relay_token: &str) -> Result<(), String> {
+    let base = relay_url.trim().trim_end_matches('/');
+    if !base.starts_with("https://") && !base.starts_with("http://") {
+        return Err("Relay URL must start with https://".to_string());
+    }
+    let ws_base = base
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let ws_url = format!("{ws_base}/relay/agent");
+
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("Invalid relay URL: {e}"))?;
+    if !relay_token.trim().is_empty() {
+        let val = HeaderValue::from_str(relay_token.trim())
+            .map_err(|_| "Relay token contains invalid characters".to_string())?;
+        req.headers_mut().insert("X-Relay-Token", val);
+    }
+
+    let connect_fut = tokio_tungstenite::connect_async(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(8), connect_fut).await {
+        Ok(Ok((mut ws, _))) => {
+            let _ = ws.close(None).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("401") || msg.contains("403") {
+                Err("Relay rejected the token (HTTP 401). Check your RELAY_TOKEN and try again.".to_string())
+            } else {
+                Err(format!("Could not reach relay: {msg}"))
+            }
+        }
+        Err(_) => Err("Timed out reaching the Cloudflare relay (8s). Check the URL and internet connection.".to_string()),
     }
 }
 
@@ -132,17 +197,35 @@ pub fn load_relay_config(data_dir: &Path) -> Option<RelayConfig> {
     None
 }
 
-pub fn spawn_relay_client(cfg: RelayConfig, router: Router, telemetry: TelemetryHub) -> JoinHandle<()> {
+pub fn spawn_relay_client(
+    cfg: RelayConfig,
+    router: Router,
+    telemetry: TelemetryHub,
+    status: Arc<Mutex<RelayStatusSnapshot>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff_secs = 2u64;
         loop {
-            match run_once(&cfg, &router, &telemetry).await {
+            *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+                state: "connecting".to_string(),
+                error: None,
+            };
+            match run_once(&cfg, &router, &telemetry, &status).await {
                 Ok(()) => {
                     backoff_secs = 2;
+                    *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+                        state: "offline".to_string(),
+                        error: Some("Relay disconnected; reconnecting…".to_string()),
+                    };
                     warn!("Cloudflare relay disconnected; reconnecting in {backoff_secs}s");
                 }
                 Err(err) => {
-                    warn!("Cloudflare relay error: {err}; retrying in {backoff_secs}s");
+                    let msg = err.to_string();
+                    *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+                        state: "offline".to_string(),
+                        error: Some(msg.clone()),
+                    };
+                    warn!("Cloudflare relay error: {msg}; retrying in {backoff_secs}s");
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
@@ -151,7 +234,12 @@ pub fn spawn_relay_client(cfg: RelayConfig, router: Router, telemetry: Telemetry
     })
 }
 
-async fn run_once(cfg: &RelayConfig, router: &Router, telemetry: &TelemetryHub) -> anyhow::Result<()> {
+async fn run_once(
+    cfg: &RelayConfig,
+    router: &Router,
+    telemetry: &TelemetryHub,
+    status: &Arc<Mutex<RelayStatusSnapshot>>,
+) -> anyhow::Result<()> {
     let base = cfg.relay_url.trim().trim_end_matches('/');
     let ws_base = base
         .replacen("https://", "wss://", 1)
@@ -168,6 +256,11 @@ async fn run_once(cfg: &RelayConfig, router: &Router, telemetry: &TelemetryHub) 
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(req).await?;
     info!("Connected to Cloudflare Worker relay at {base}");
+    *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
+        state: "connected".to_string(),
+        error: None,
+    };
+
     let (mut write, mut read) = ws_stream.split();
     let mut rx = telemetry.subscribe();
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
@@ -239,6 +332,8 @@ async fn dispatch_local(router: Router, t: TunnelRequest) -> TunnelResponse {
             builder = builder.header(name, val);
         }
     }
+    // Tag relayed requests so agent-service can report connection type accurately.
+    builder = builder.header("x-via-relay", "1");
 
     let req = match builder.body(Body::from(body_bytes)) {
         Ok(r) => r,
@@ -249,42 +344,37 @@ async fn dispatch_local(router: Router, t: TunnelRequest) -> TunnelResponse {
                 status: 400,
                 headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
                 body_b64: base64::engine::general_purpose::STANDARD.encode(
-                    serde_json::json!({"code":"BAD_REQUEST","message":err.to_string()}).to_string(),
+                    serde_json::json!({ "code": "BAD_REQUEST", "message": err.to_string() })
+                        .to_string(),
                 ),
             };
         }
     };
 
-    match router.oneshot(req).await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let mut out_headers = HashMap::new();
-            for (k, v) in resp.headers() {
-                if let Ok(vs) = v.to_str() {
-                    out_headers.insert(k.to_string(), vs.to_string());
-                }
-            }
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map(|c| c.to_bytes().to_vec())
-                .unwrap_or_default();
-            TunnelResponse {
-                kind: "http_response",
-                id: t.id,
-                status,
-                headers: out_headers,
-                body_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            }
+    let resp = match router.oneshot(req).await {
+        Ok(r) => r,
+        Err(never) => match never {},
+    };
+
+    let status = resp.status().as_u16();
+    let mut headers = HashMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(v) = val.to_str() {
+            headers.insert(name.as_str().to_string(), v.to_string());
         }
-        Err(_) => TunnelResponse {
-            kind: "http_response",
-            id: t.id,
-            status: 500,
-            headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-            body_b64: base64::engine::general_purpose::STANDARD
-                .encode(br#"{"code":"INTERNAL_ERROR","message":"relay dispatch failed"}"#),
-        },
+    }
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
+
+    TunnelResponse {
+        kind: "http_response",
+        id: t.id,
+        status,
+        headers,
+        body_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
     }
 }

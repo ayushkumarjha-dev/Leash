@@ -10,6 +10,10 @@ const DEFAULT_IPC_PORT: u16 = 8444;
 pub struct HelperDeviceView {
     pub device_id: String,
     pub device_name: String,
+    #[serde(default)]
+    pub device_model: String,
+    #[serde(default)]
+    pub paired_at: i64,
     pub last_seen: i64,
     pub key_preview: String,
 }
@@ -19,47 +23,46 @@ pub struct ActivityEntryDto {
     pub id: i64,
     pub title: String,
     pub detail: String,
+    #[allow(dead_code)]
     pub timestamp: i64,
+    #[allow(dead_code)]
     pub is_alert: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct BatteryDto {
-    pub percent: u8,
-    pub is_charging: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TelemetryDto {
-    pub cpu_percent: f32,
-    pub ram_percent: f32,
-    pub ram_used_gb: f32,
-    pub ram_total_gb: f32,
-    pub battery: Option<BatteryDto>,
-    pub temperature_celsius: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScheduledPowerDto {
-    pub action: String,
-    pub execute_at_unix: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HelperStateDto {
     pub laptop_name: String,
-    pub cert_fingerprint: String,
-    pub local_address: String,
-    pub tailscale_address: Option<String>,
+    #[serde(default)]
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub relay_status: String,
+    #[serde(default)]
+    pub relay_error: Option<String>,
+    #[serde(default)]
+    pub connection_type: String,
+    #[serde(default)]
+    pub terms_accepted: bool,
+    #[serde(default)]
+    pub pin_set: bool,
+    #[serde(default)]
+    pub setup_complete: bool,
+    #[serde(default)]
+    pub pin_failed_attempts: u32,
+    #[serde(default)]
+    pub pin_locked_until: i64,
     pub paused: bool,
-    pub camera_enabled: bool,
     pub qr_payload: String,
     pub qr_expires_at: i64,
     pub paired_devices: Vec<HelperDeviceView>,
-    pub scheduled_power: Option<ScheduledPowerDto>,
     pub recent_activity: Vec<ActivityEntryDto>,
-    pub telemetry: TelemetryDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PinVerifyDto {
+    pub ok: bool,
+    pub failed_attempts: u32,
+    pub locked_until_unix: i64,
+    pub retry_after_secs: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +77,18 @@ struct PendingCaptureResponse {
     pub job: Option<PendingCaptureDto>,
     #[serde(default)]
     pub lock_screen: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SetupRelayAndPinBody {
+    relay_url: String,
+    relay_token: String,
+    pin: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyPinBody {
+    pin: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,12 +107,6 @@ struct CameraFailedBody {
 }
 
 #[derive(Debug, Serialize)]
-struct UpdateRelayBody {
-    relay_url: String,
-    relay_token: String,
-}
-
-#[derive(Debug, Serialize)]
 struct UpdateSettingsBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     paused: Option<bool>,
@@ -105,10 +114,16 @@ struct UpdateSettingsBody {
     camera_enabled: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ErrorEnvelope {
+    message: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct IpcClient {
     base_url: String,
     agent: ureq::Agent,
+    long_agent: ureq::Agent,
 }
 
 impl IpcClient {
@@ -118,11 +133,15 @@ impl IpcClient {
             .and_then(|p| p.parse().ok())
             .unwrap_or(DEFAULT_IPC_PORT);
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2000))
+            .build();
+        let long_agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(12))
             .build();
         Self {
             base_url: format!("http://127.0.0.1:{port}"),
             agent,
+            long_agent,
         }
     }
 
@@ -148,35 +167,96 @@ impl IpcClient {
         None
     }
 
+    fn extract_error(err: ureq::Error, fallback: &str) -> String {
+        match err {
+            ureq::Error::Status(_, resp) => {
+                if let Ok(text) = resp.into_string() {
+                    if let Ok(parsed) = serde_json::from_str::<ErrorEnvelope>(&text) {
+                        if let Some(msg) = parsed.message.filter(|m| !m.trim().is_empty()) {
+                            return msg;
+                        }
+                    }
+                    if !text.trim().is_empty() {
+                        return text.trim().to_string();
+                    }
+                }
+                fallback.to_string()
+            }
+            ureq::Error::Transport(t) => format!("{fallback}: {t}"),
+        }
+    }
+
     pub fn fetch_state(&self) -> Result<HelperStateDto, String> {
-        let token = Self::read_token().ok_or_else(|| "helper.token not found".to_string())?;
+        let token = Self::read_token()
+            .ok_or_else(|| "Background service token not found. Make sure Leash is installed and running.".to_string())?;
         let resp = self
             .agent
             .get(&format!("{}/internal/state", self.base_url))
             .set("X-Helper-Token", &token)
             .call()
-            .map_err(|e| format!("service unreachable: {e}"))?;
+            .map_err(|e| Self::extract_error(e, "Cannot reach the Leash background service"))?;
         resp.into_json::<HelperStateDto>()
-            .map_err(|e| format!("invalid IPC response: {e}"))
+            .map_err(|e| format!("Invalid response from Leash background service: {e}"))
+    }
+
+    pub fn accept_terms(&self) -> Result<(), String> {
+        let token = Self::read_token().ok_or_else(|| "Background service token not found.".to_string())?;
+        self.agent
+            .post(&format!("{}/internal/setup/terms", self.base_url))
+            .set("X-Helper-Token", &token)
+            .call()
+            .map_err(|e| Self::extract_error(e, "Could not save terms acceptance"))?;
+        Ok(())
+    }
+
+    pub fn setup_relay_and_pin(
+        &self,
+        relay_url: &str,
+        relay_token: &str,
+        pin: &str,
+    ) -> Result<(), String> {
+        let token = Self::read_token().ok_or_else(|| "Background service token not found.".to_string())?;
+        let body = SetupRelayAndPinBody {
+            relay_url: relay_url.to_string(),
+            relay_token: relay_token.to_string(),
+            pin: pin.to_string(),
+        };
+        self.long_agent
+            .post(&format!("{}/internal/setup/relay-and-pin", self.base_url))
+            .set("X-Helper-Token", &token)
+            .send_json(body)
+            .map_err(|e| Self::extract_error(e, "Relay verification failed"))?;
+        Ok(())
+    }
+
+    pub fn verify_pin(&self, pin: &str) -> Result<PinVerifyDto, String> {
+        let token = Self::read_token().ok_or_else(|| "Background service token not found.".to_string())?;
+        let body = VerifyPinBody {
+            pin: pin.to_string(),
+        };
+        match self
+            .agent
+            .post(&format!("{}/internal/pin/verify", self.base_url))
+            .set("X-Helper-Token", &token)
+            .send_json(body)
+        {
+            Ok(resp) => resp
+                .into_json::<PinVerifyDto>()
+                .map_err(|e| format!("Invalid PIN verification response: {e}")),
+            Err(ureq::Error::Status(401, resp)) | Err(ureq::Error::Status(429, resp)) => resp
+                .into_json::<PinVerifyDto>()
+                .map_err(|e| format!("Invalid PIN verification response: {e}")),
+            Err(err) => Err(Self::extract_error(err, "Could not verify PIN")),
+        }
     }
 
     pub fn refresh_pairing(&self) -> Result<(), String> {
-        let token = Self::read_token().ok_or_else(|| "helper.token not found".to_string())?;
+        let token = Self::read_token().ok_or_else(|| "Background service token not found.".to_string())?;
         self.agent
             .post(&format!("{}/internal/pairing/refresh", self.base_url))
             .set("X-Helper-Token", &token)
             .call()
-            .map_err(|e| format!("refresh failed: {e}"))?;
-        Ok(())
-    }
-
-    pub fn revoke_device(&self, device_id: &str) -> Result<(), String> {
-        let token = Self::read_token().ok_or_else(|| "helper.token not found".to_string())?;
-        self.agent
-            .post(&format!("{}/internal/devices/{device_id}/revoke", self.base_url))
-            .set("X-Helper-Token", &token)
-            .call()
-            .map_err(|e| format!("revoke failed: {e}"))?;
+            .map_err(|e| Self::extract_error(e, "Could not refresh QR code"))?;
         Ok(())
     }
 
@@ -185,7 +265,7 @@ impl IpcClient {
         paused: Option<bool>,
         camera_enabled: Option<bool>,
     ) -> Result<(), String> {
-        let token = Self::read_token().ok_or_else(|| "helper.token not found".to_string())?;
+        let token = Self::read_token().ok_or_else(|| "Background service token not found.".to_string())?;
         let body = UpdateSettingsBody {
             paused,
             camera_enabled,
@@ -194,21 +274,7 @@ impl IpcClient {
             .post(&format!("{}/internal/settings", self.base_url))
             .set("X-Helper-Token", &token)
             .send_json(body)
-            .map_err(|e| format!("settings update failed: {e}"))?;
-        Ok(())
-    }
-
-    pub fn update_relay(&self, relay_url: &str, relay_token: &str) -> Result<(), String> {
-        let token = Self::read_token().ok_or_else(|| "helper.token not found".to_string())?;
-        let body = UpdateRelayBody {
-            relay_url: relay_url.to_string(),
-            relay_token: relay_token.to_string(),
-        };
-        self.agent
-            .post(&format!("{}/internal/relay", self.base_url))
-            .set("X-Helper-Token", &token)
-            .send_json(body)
-            .map_err(|e| format!("relay update failed: {e}"))?;
+            .map_err(|e| Self::extract_error(e, "Settings update failed"))?;
         Ok(())
     }
 

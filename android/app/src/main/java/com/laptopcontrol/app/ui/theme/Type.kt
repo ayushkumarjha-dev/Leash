@@ -15,6 +15,14 @@ val InterFontFamily = FontFamily(
     Font(R.font.inter_bold, FontWeight.Bold),
 )
 
+val SerifFontFamily = FontFamily(
+    Font(R.font.source_serif_4, FontWeight.Normal),
+)
+
+val MonoFontFamily = FontFamily(
+    Font(R.font.jetbrains_mono, FontWeight.Medium),
+)
+
 val TabularStyle = TextStyle(
     fontFamily = InterFontFamily,
     fontFeatureSettings = "tnum",

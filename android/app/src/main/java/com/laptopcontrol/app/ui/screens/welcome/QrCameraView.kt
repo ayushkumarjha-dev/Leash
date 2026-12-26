@@ -2,6 +2,7 @@ package com.laptopcontrol.app.ui.screens.welcome
 
 import android.util.Size
 import androidx.annotation.OptIn
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
@@ -12,9 +13,12 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -27,17 +31,19 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Live CameraX preview + ML Kit QR-only scanner bound to the current Compose lifecycle.
- * Only triggers [onQrScanned] when a valid `lc://pair?...` LaptopControl QR payload is decoded.
+ * Live CameraX preview + ML Kit QR scanner with torch control and clean reset on retry.
  */
 @OptIn(ExperimentalGetImage::class)
 @Composable
 fun QrCameraView(
+    torchEnabled: Boolean,
+    scanKey: Int = 0,
     onQrScanned: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val emitted = remember { AtomicBoolean(false) }
+    var cameraRef by remember { mutableStateOf<Camera?>(null) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember {
         val options = BarcodeScannerOptions.Builder()
@@ -46,8 +52,17 @@ fun QrCameraView(
         BarcodeScanning.getClient(options)
     }
 
+    LaunchedEffect(scanKey) {
+        emitted.set(false)
+    }
+
+    LaunchedEffect(torchEnabled, cameraRef) {
+        runCatching { cameraRef?.cameraControl?.enableTorch(torchEnabled) }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { cameraRef?.cameraControl?.enableTorch(false) }
             runCatching { scanner.close() }
             executor.shutdown()
         }
@@ -105,12 +120,13 @@ fun QrCameraView(
 
                     runCatching {
                         cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
+                        val bound = cameraProvider.bindToLifecycle(
                             lifecycleOwner,
                             CameraSelector.DEFAULT_BACK_CAMERA,
                             preview,
                             analysis,
                         )
+                        cameraRef = bound
                     }
                 },
                 ContextCompat.getMainExecutor(ctx),
