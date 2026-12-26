@@ -22,7 +22,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
-              <p className="text-xs text-[#5e5d59]">v1.1.0 · 24.22 MB · Windows 11 x64 (Tauri UI + Service)</p>
+              <p className="text-xs text-[#5e5d59]">v2.0.0 · 15.47 MB · Windows 11 x64 (Tauri UI)</p>
             </div>
             <Monitor className="h-5 w-5 text-[#30302e]" />
           </div>
