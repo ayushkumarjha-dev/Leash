@@ -1,7 +1,7 @@
 import { Download, Monitor, ShieldCheck, Smartphone } from "lucide-react";
 import { ANDROID_DOWNLOAD_URL, WINDOWS_DOWNLOAD_URL } from "../components/Layout";
 
-const WINDOWS_SHA256 = "02FD431637A143AB7E27FAD433F4770260E7FA29E5A596CD27AE4D361D279A4C";
+const WINDOWS_SHA256 = "EFAC10F6E5387604C48E5F447576865E0BEB09E09CE64E6BD7316B833E11693D";
 const ANDROID_SHA256 = "D57B6D6F0062C2F666806D2CADB3BD85E5B59ECB5C59049E19CE2F5D437E345B";
 
 export function DownloadPage() {
@@ -22,7 +22,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
-              <p className="text-xs text-[#5e5d59]">v1.1.0 · 20.96 MB · Windows 11 x64</p>
+              <p className="text-xs text-[#5e5d59]">v1.1.0 · 24.22 MB · Windows 11 x64 (Tauri UI + Service)</p>
             </div>
             <Monitor className="h-5 w-5 text-[#30302e]" />
           </div>

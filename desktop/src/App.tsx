@@ -1,16 +1,44 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { SetupWizard } from "./components/SetupWizard";
 import { Dashboard } from "./components/Dashboard";
+import { fetchState, HelperStateDto, isTauriRuntime } from "./api/backend";
 
 export function App() {
   const params = new URLSearchParams(window.location.search);
   const screenParam = params.get("screen");
-  const initialView: "wizard" | "dashboard" = screenParam === "dashboard" ? "dashboard" : "wizard";
+  const initialView: "wizard" | "dashboard" =
+    screenParam === "dashboard" ? "dashboard" : isTauriRuntime() ? "dashboard" : "wizard";
   const initialStage =
     screenParam === "connecting" || screenParam === "qr" ? screenParam : "cloud";
 
   const [view, setView] = useState<"wizard" | "dashboard">(initialView);
-  const [connectionMode, setConnectionMode] = useState<"cloud" | "local">("cloud");
+  const [liveState, setLiveState] = useState<HelperStateDto | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(null);
+  const [autoRouted, setAutoRouted] = useState(false);
+
+  const poll = useCallback(async () => {
+    try {
+      const s = await fetchState();
+      setLiveState(s);
+      setServiceError(null);
+      if (isTauriRuntime() && !autoRouted && !screenParam) {
+        setAutoRouted(true);
+        if (!s.relay_url && s.paired_devices.length === 0) {
+          setView("wizard");
+        } else {
+          setView("dashboard");
+        }
+      }
+    } catch (err) {
+      setServiceError(err instanceof Error ? err.message : String(err));
+    }
+  }, [autoRouted, screenParam]);
+
+  useEffect(() => {
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => clearInterval(id);
+  }, [poll]);
 
   return (
     <div className="min-h-screen w-full bg-[#faf9f5] text-[#141413] p-6 flex flex-col">
@@ -49,14 +77,19 @@ export function App() {
       <main className="mx-auto w-full max-w-5xl flex-1">
         {view === "wizard" ? (
           <SetupWizard
+            liveState={liveState}
+            onStateUpdate={setLiveState}
             initialStage={initialStage}
-            onComplete={(mode) => {
-              setConnectionMode(mode);
-              setView("dashboard");
-            }}
+            onComplete={() => setView("dashboard")}
           />
         ) : (
-          <Dashboard connectionMode={connectionMode} onOpenWizard={() => setView("wizard")} />
+          <Dashboard
+            liveState={liveState}
+            serviceError={serviceError}
+            onStateUpdate={setLiveState}
+            onRetry={poll}
+            onOpenWizard={() => setView("wizard")}
+          />
         )}
       </main>
     </div>

@@ -8,24 +8,35 @@ import {
   EyeOff,
   Loader2,
   RefreshCw,
-  Smartphone,
   Wifi,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { EditorialHeading, OatCard, StatusPill } from "./GlassUi";
-import { MOCK_DEVICE_NAME, MOCK_QR_PAYLOAD } from "../mock/mockData";
+import {
+  HelperStateDto,
+  isTauriRuntime,
+  refreshQr,
+  saveRelay,
+} from "../api/backend";
+import { MOCK_QR_PAYLOAD } from "../mock/mockData";
 
-type WizardStage = "cloud" | "connecting" | "qr" | "approve" | "expired" | "offline";
+type WizardStage = "cloud" | "connecting" | "qr" | "expired" | "offline";
 
 export function SetupWizard({
+  liveState,
+  onStateUpdate,
   onComplete,
   initialStage = "cloud",
 }: {
+  liveState: HelperStateDto | null;
+  onStateUpdate: (s: HelperStateDto) => void;
   onComplete: (mode: "cloud" | "local") => void;
   initialStage?: WizardStage;
 }) {
   const [stage, setStage] = useState<WizardStage>(initialStage);
-  const [relayUrl, setRelayUrl] = useState("https://leash-relay.example.workers.dev");
+  const [relayUrl, setRelayUrl] = useState(
+    liveState?.relay_url || "https://leash-relay.example.workers.dev",
+  );
   const [relayToken, setRelayToken] = useState("");
   const [showToken, setShowToken] = useState(false);
   const [touchedUrl, setTouchedUrl] = useState(false);
@@ -33,63 +44,75 @@ export function SetupWizard({
 
   const [connectStep, setConnectStep] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
-  const [simulateFailure, setSimulateFailure] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [countdown, setCountdown] = useState(119); // 2 minutes (01:59)
-  const [qrPayload, setQrPayload] = useState(MOCK_QR_PAYLOAD);
+  const [countdown, setCountdown] = useState(119);
+  const qrPayload = liveState?.qr_payload || MOCK_QR_PAYLOAD;
 
   const urlValid = /^https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(relayUrl.trim());
-  const tokenValid = relayToken.trim().length >= 12;
+  const tokenValid = relayToken.trim().length >= 8;
   const canConnect = urlValid && tokenValid;
 
-  const activePill =
-    stage === "cloud" ? 0 : stage === "connecting" ? 1 : 2;
+  const activePill = stage === "cloud" ? 0 : stage === "connecting" ? 1 : 2;
 
   useEffect(() => {
-    if (stage !== "connecting") return;
-    setFailedStep(null);
-    setConnectStep(0);
-    const t1 = setTimeout(() => setConnectStep(1), 600);
-    const t2 = setTimeout(() => {
-      if (simulateFailure) {
-        setFailedStep(1);
-      } else {
-        setConnectStep(2);
+    if (stage !== "qr" || !liveState?.qr_expires_at) return;
+    const sync = () => {
+      const rem = Math.max(0, liveState.qr_expires_at - Math.floor(Date.now() / 1000));
+      setCountdown(rem);
+      if (rem === 0 && isTauriRuntime()) {
+        setStage("expired");
       }
-    }, 1200);
-    const t3 = setTimeout(() => {
-      if (!simulateFailure) {
-        setCountdown(119);
-        setStage("qr");
-      }
-    }, 1800);
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-      clearTimeout(t3);
     };
-  }, [stage, simulateFailure]);
-
-  useEffect(() => {
-    if (stage !== "qr") return;
-    const timer = setInterval(() => {
-      setCountdown((c) => {
-        if (c <= 1) {
-          setStage("expired");
-          return 0;
-        }
-        return c - 1;
-      });
-    }, 1000);
+    sync();
+    const timer = setInterval(sync, 1000);
     return () => clearInterval(timer);
-  }, [stage]);
+  }, [stage, liveState?.qr_expires_at]);
+
+  const handleConnect = async () => {
+    setStage("connecting");
+    setFailedStep(null);
+    setErrorMsg(null);
+    setConnectStep(0);
+    try {
+      setConnectStep(1);
+      const updated = await saveRelay(relayUrl.trim(), relayToken.trim());
+      onStateUpdate(updated);
+      setConnectStep(2);
+      setTimeout(() => setStage("qr"), 450);
+    } catch (err) {
+      setFailedStep(1);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLocalOnly = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const updated = await saveRelay("", "");
+        onStateUpdate(updated);
+      } catch {
+        // Proceed to QR even if relay was already empty
+      }
+    }
+    setStage("qr");
+  };
+
+  const handleRefresh = async () => {
+    try {
+      const updated = await refreshQr();
+      onStateUpdate(updated);
+      setStage("qr");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const mins = String(Math.floor(countdown / 60)).padStart(2, "0");
   const secs = String(countdown % 60).padStart(2, "0");
 
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 py-4">
-      {/* Step Pills */}
       <div className="flex flex-wrap items-center gap-2">
         {["1 Cloud details", "2 Connecting", "3 Pair phone"].map((label, idx) => (
           <span
@@ -107,7 +130,6 @@ export function SetupWizard({
         ))}
       </div>
 
-      {/* Step 1: Cloud details */}
       {stage === "cloud" && (
         <OatCard className="space-y-6">
           <EditorialHeading
@@ -163,53 +185,35 @@ export function SetupWizard({
               {touchedToken && !tokenValid && (
                 <p className="flex items-center gap-1.5 text-xs text-[#141413]">
                   <AlertTriangle className="h-3.5 w-3.5" />
-                  Relay token must be at least 12 characters.
+                  Relay token must be at least 8 characters.
                 </p>
               )}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#dedcd1] pt-4">
-            <button
-              type="button"
-              onClick={() => onComplete("local")}
-              className="leash-btn-secondary"
-            >
+            <button type="button" onClick={handleLocalOnly} className="niyo-btn-secondary">
               <Wifi className="h-3.5 w-3.5" />
               Use local network only
             </button>
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-1.5 text-xs text-[#5e5d59] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={simulateFailure}
-                  onChange={(e) => setSimulateFailure(e.target.checked)}
-                  className="accent-[#141413]"
-                />
-                Preview failure
-              </label>
-              <button
-                type="button"
-                disabled={!canConnect}
-                onClick={() => setStage("connecting")}
-                className="leash-btn-primary"
-              >
-                Connect
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={!canConnect}
+              onClick={handleConnect}
+              className="niyo-btn-primary"
+            >
+              Connect
+            </button>
           </div>
         </OatCard>
       )}
 
-      {/* Step 2: Connecting */}
       {stage === "connecting" && (
         <OatCard className="space-y-6">
           <EditorialHeading
             lead={failedStep !== null ? "Connection failed." : "Connecting."}
             statement={
-              failedStep !== null
-                ? "Check your relay details and try again."
-                : "Establishing an outbound WebSocket to your Cloudflare relay."
+              errorMsg || "Establishing an outbound WebSocket to your Cloudflare relay."
             }
           />
 
@@ -237,21 +241,10 @@ export function SetupWizard({
 
           {failedStep !== null && (
             <div className="flex gap-3 border-t border-[#dedcd1] pt-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setSimulateFailure(false);
-                  setStage("connecting");
-                }}
-                className="leash-btn-primary"
-              >
+              <button type="button" onClick={handleConnect} className="niyo-btn-primary">
                 Retry
               </button>
-              <button
-                type="button"
-                onClick={() => setStage("cloud")}
-                className="leash-btn-secondary"
-              >
+              <button type="button" onClick={() => setStage("cloud")} className="niyo-btn-secondary">
                 Edit details
               </button>
             </div>
@@ -259,74 +252,29 @@ export function SetupWizard({
         </OatCard>
       )}
 
-      {/* Step 3: QR pairing */}
       {stage === "qr" && (
         <OatCard className="flex flex-col items-center gap-5 text-center py-8">
-          <EditorialHeading
-            lead="Device connected."
-            statement="Scan with the Leash app."
-          />
+          <EditorialHeading lead="Device connected." statement="Scan with the Leash app." />
 
           <div className="rounded-2xl bg-white p-4 border border-[#dedcd1]">
             <QRCodeSVG value={qrPayload} size={220} level="M" />
           </div>
 
-          <div className="leash-mono-upper text-xs font-medium text-[#30302e]">
+          <div className="niyo-mono-upper text-xs font-medium text-[#30302e]">
             EXPIRES IN {mins}:{secs}
           </div>
 
           <div className="flex flex-wrap justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setCountdown(119);
-                setQrPayload(`${MOCK_QR_PAYLOAD}&r=${Date.now()}`);
-              }}
-              className="leash-btn-secondary"
-            >
+            <button type="button" onClick={handleRefresh} className="niyo-btn-secondary">
               <RefreshCw className="h-3.5 w-3.5" />
               Refresh code
             </button>
             <button
               type="button"
-              onClick={() => setStage("approve")}
-              className="leash-btn-primary"
+              onClick={() => onComplete(liveState?.relay_url ? "cloud" : "local")}
+              className="niyo-btn-primary"
             >
-              Simulate phone scan
-            </button>
-            <button
-              type="button"
-              onClick={() => setStage("expired")}
-              className="leash-btn-secondary"
-            >
-              Preview expired
-            </button>
-            <button
-              type="button"
-              onClick={() => setStage("offline")}
-              className="leash-btn-secondary"
-            >
-              Preview offline
-            </button>
-          </div>
-        </OatCard>
-      )}
-
-      {stage === "approve" && (
-        <OatCard className="flex flex-col items-center gap-4 text-center py-8">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#e8e6dc]">
-            <Smartphone className="h-5 w-5 text-[#141413]" />
-          </div>
-          <EditorialHeading
-            lead="Approve phone."
-            statement={`Realme RMX3710 wants to pair with ${MOCK_DEVICE_NAME}.`}
-          />
-          <div className="flex gap-3 pt-2">
-            <button type="button" onClick={() => setStage("qr")} className="leash-btn-secondary">
-              Reject
-            </button>
-            <button type="button" onClick={() => onComplete("cloud")} className="leash-btn-primary">
-              Approve
+              Open dashboard
             </button>
           </div>
         </OatCard>
@@ -336,14 +284,7 @@ export function SetupWizard({
         <OatCard className="flex flex-col items-center gap-4 text-center py-10">
           <Clock className="h-7 w-7 text-[#5e5d59]" />
           <EditorialHeading lead="Code expired." statement="Generate a fresh pairing QR code." />
-          <button
-            type="button"
-            onClick={() => {
-              setCountdown(119);
-              setStage("qr");
-            }}
-            className="leash-btn-primary"
-          >
+          <button type="button" onClick={handleRefresh} className="niyo-btn-primary">
             Refresh code
           </button>
         </OatCard>
@@ -352,15 +293,10 @@ export function SetupWizard({
       {stage === "offline" && (
         <OatCard className="flex flex-col items-center gap-4 text-center py-10">
           <CloudOff className="h-7 w-7 text-[#5e5d59]" />
-          <EditorialHeading lead="Relay offline." statement="Could not reach Cloudflare relay." />
-          <div className="flex gap-3">
-            <button type="button" onClick={() => setStage("connecting")} className="leash-btn-primary">
-              Retry
-            </button>
-            <button type="button" onClick={() => onComplete("local")} className="leash-btn-secondary">
-              Use local network only
-            </button>
-          </div>
+          <EditorialHeading lead="Service offline." statement="Start LaptopControlService on Windows." />
+          <button type="button" onClick={() => setStage("cloud")} className="niyo-btn-primary">
+            Retry
+          </button>
         </OatCard>
       )}
     </div>
