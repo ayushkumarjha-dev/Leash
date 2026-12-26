@@ -22,7 +22,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
-              <p className="text-xs text-[#5e5d59]">v2.0.0 · 20.96 MB · Windows 11 x64</p>
+              <p className="text-xs text-[#5e5d59]">v1.1.0 · 20.96 MB · Windows 11 x64</p>
             </div>
             <Monitor className="h-5 w-5 text-[#30302e]" />
           </div>
@@ -65,7 +65,7 @@ export function DownloadPage() {
           Verify checksum in PowerShell
         </div>
         <pre className="overflow-x-auto rounded-xl border border-[#dedcd1] bg-[#faf9f5] p-4 font-mono text-xs text-[#30302e]">
-          Get-FileHash .\laptopcontrol-installer.exe -Algorithm SHA256
+          Get-FileHash .\LaptopControl-Setup.exe -Algorithm SHA256
         </pre>
       </div>
     </div>
