@@ -897,15 +897,17 @@ fn draw_qr_code(ui: &mut egui::Ui, matrix: &[bool], size: usize, target_px: f32)
 }
 
 fn main() -> eframe::Result<()> {
+    let start_in_background = std::env::args().any(|a| a == "--background");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([410.0, 720.0])
             .with_min_inner_size([360.0, 560.0])
-            .with_title("LaptopControl"),
+            .with_visible(!start_in_background)
+            .with_title("Leash"),
         ..Default::default()
     };
     eframe::run_native(
-        "LaptopControl",
+        "Leash",
         options,
         Box::new(|cc| Ok(Box::new(LaptopControlApp::new(cc)))),
     )

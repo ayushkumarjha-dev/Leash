@@ -150,7 +150,7 @@ pub fn install_all(log: &mut dyn FnMut(&str)) -> Result<(), String> {
     );
 
     log("Enabling tray helper at Windows sign-in…");
-    let quoted_helper = format!("\"{}\"", helper_exe.display());
+    let quoted_helper = format!("\"{}\" --background", helper_exe.display());
     let _ = run_cmd(
         "reg",
         &[

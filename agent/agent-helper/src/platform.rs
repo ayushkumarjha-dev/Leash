@@ -25,7 +25,7 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
     {
         if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let quoted = format!("\"{}\"", exe.display());
+            let quoted = format!("\"{}\" --background", exe.display());
             let out = std::process::Command::new("reg")
                 .args([
                     "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &quoted, "/f",
