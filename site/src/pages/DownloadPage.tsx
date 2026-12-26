@@ -1,8 +1,8 @@
 import { Download, Monitor, ShieldCheck, Smartphone } from "lucide-react";
 import { ANDROID_DOWNLOAD_URL, WINDOWS_DOWNLOAD_URL } from "../components/Layout";
 
-const WINDOWS_SHA256 = "462496B50D4E96868C8D2264B1A3205195B5C54EAFBF30FC53EE1516500481F9";
-const ANDROID_SHA256 = "ECF0CF1168FE5F156D002694494E8FC7D079EB1CA8D48674D3A22BC58423F76E";
+const WINDOWS_SHA256 = "1CB188DF0AC08040956D6F94328B979393B6818AED683B9D8F130995454CC4A0";
+const ANDROID_SHA256 = "7CDF6FD434FF406DDB11E4D65566AFEEE49890ED9925C3F7AE0321397C0211EA";
 
 export function DownloadPage() {
   return (
@@ -22,12 +22,12 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
-              <p className="text-xs text-[#5e5d59]">v2.0.0 · 21.13 MB · Windows 11 x64 (Native Rust UI + Service)</p>
+              <p className="text-xs text-[#5e5d59]">v2.1.0 · 24.48 MB · Windows 11 x64 (Native Rust UI + Service)</p>
             </div>
             <Monitor className="h-5 w-5 text-[#30302e]" />
           </div>
           <p className="text-sm text-[#5e5d59] leading-relaxed">
-            Includes the 24/7 Rust background service (<code className="text-[#141413]">agent-service</code>), system tray app (<code className="text-[#141413]">agent-helper</code>), Event ID 4625 audit setup, and Apps &amp; Features uninstaller.
+            Installs <code className="text-[#141413]">Leash.exe</code> and the 24/7 background service (<code className="text-[#141413]">LeashService.exe</code>), adds Start Menu &amp; Desktop shortcuts, configures Event ID 4625 auditing, and registers full uninstall in Windows Installed apps.
           </p>
           <div className="leash-mono-upper border-t border-[#dedcd1] pt-3 text-[11px] text-[#5e5d59] break-all">
             SHA-256: {WINDOWS_SHA256}
@@ -42,7 +42,7 @@ export function DownloadPage() {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-lg font-semibold text-[#141413]">Leash for Android</h2>
-              <p className="text-xs text-[#5e5d59]">v2.0.0 · 41.72 MB · Android 9+ with Biometrics</p>
+              <p className="text-xs text-[#5e5d59]">v2.1.0 · 41.72 MB · Android 8+ (API 26+) with Biometrics</p>
             </div>
             <Smartphone className="h-5 w-5 text-[#30302e]" />
           </div>
@@ -65,7 +65,7 @@ export function DownloadPage() {
           Verify checksum in PowerShell
         </div>
         <pre className="overflow-x-auto rounded-xl border border-[#dedcd1] bg-[#faf9f5] p-4 font-mono text-xs text-[#30302e]">
-          Get-FileHash .\LaptopControl-Setup.exe -Algorithm SHA256
+          Get-FileHash .\Leash-Setup.exe -Algorithm SHA256
         </pre>
       </div>
     </div>

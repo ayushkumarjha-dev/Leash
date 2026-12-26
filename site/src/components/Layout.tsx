@@ -3,9 +3,9 @@ import React from "react";
 export type PageRoute = "/" | "/features" | "/guide" | "/download" | "/faq";
 
 export const WINDOWS_DOWNLOAD_URL =
-  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.0.0/LaptopControl-Setup.exe";
+  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Setup.exe";
 export const ANDROID_DOWNLOAD_URL =
-  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.0.0/Leash-Android.apk";
+  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Android.apk";
 
 export function LeashMark({ size = 28 }: { size?: number }) {
   return (

@@ -23,7 +23,7 @@ export function GuidePage({ navigate }: { navigate: (to: PageRoute) => void }) {
           <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 01 · DOWNLOAD</div>
           <h2 className="text-lg font-semibold text-[#141413]">Download the Windows installer &amp; Android APK</h2>
           <p className="text-sm text-[#5e5d59] leading-relaxed">
-            Download <code className="text-[#141413]">laptopcontrol-installer.exe</code> on your Windows 11 laptop and <code className="text-[#141413]">app-debug.apk</code> on your Android phone. On Android, enable <strong className="text-[#141413]">Install unknown apps</strong> when prompted.
+            Download <code className="text-[#141413]">Leash-Setup.exe</code> on your Windows 11 laptop and <code className="text-[#141413]">Leash-Android.apk</code> on your Android phone. On Android, enable <strong className="text-[#141413]">Install unknown apps</strong> when prompted.
           </p>
           <div className="flex flex-wrap gap-3">
             <a href={WINDOWS_DOWNLOAD_URL} className="leash-btn-primary">
@@ -38,19 +38,19 @@ export function GuidePage({ navigate }: { navigate: (to: PageRoute) => void }) {
         {/* Step 2 */}
         <div className="leash-card p-6 space-y-2">
           <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 02 · INSTALL ON WINDOWS 11</div>
-          <h2 className="text-lg font-semibold text-[#141413]">Run the installer &amp; click Install 24/7</h2>
+          <h2 className="text-lg font-semibold text-[#141413]">Run the installer &amp; click Install</h2>
           <p className="text-sm text-[#5e5d59] leading-relaxed">
-            Double-click <code className="text-[#141413]">laptopcontrol-installer.exe</code>, click <strong className="text-[#141413]">Install 24/7</strong>, and accept the Windows UAC prompt. Leash installs the 24/7 Windows service, configures the private firewall rule, and registers the tray app to start silently in the background when Windows boots.
+            Double-click <code className="text-[#141413]">Leash-Setup.exe</code>, click <strong className="text-[#141413]">Install</strong>, and accept the Windows UAC prompt. Leash installs to <code className="text-[#141413]">C:\Program Files\Leash</code>, adds a proper <strong className="text-[#141413]">Leash</strong> entry to Windows Start Menu and Search, configures the private firewall rule, and sets up the background service. Click <strong className="text-[#141413]">Open Leash</strong> when finished.
           </p>
         </div>
 
         {/* Step 3 */}
         <div className="leash-card p-6 grid gap-6 md:grid-cols-[1fr_360px] items-center">
           <div className="space-y-2">
-            <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 03 · CONNECT RELAY OR WI-FI</div>
-            <h2 className="text-lg font-semibold text-[#141413]">Enter your Cloudflare Relay (or use local Wi-Fi)</h2>
+            <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 03 · TERMS, RELAY &amp; PIN</div>
+            <h2 className="text-lg font-semibold text-[#141413]">Accept terms, verify Cloudflare relay &amp; set a 6-digit PIN</h2>
             <p className="text-sm text-[#5e5d59] leading-relaxed">
-              Click the Leash icon in your Windows system tray. Paste your Cloudflare Worker URL and <code className="text-[#141413]">RELAY_TOKEN</code>, then click <strong className="text-[#141413]">Connect</strong>. If you only want to control your laptop on home Wi-Fi or hotspot, click <strong className="text-[#141413]">Use local network only</strong>.
+              Accept the draft terms, then paste your Cloudflare Worker URL and <code className="text-[#141413]">RELAY_TOKEN</code>, choose a 6-digit PIN, and click <strong className="text-[#141413]">Continue</strong>. Leash verifies the relay connection before displaying your 60-second rotating QR code.
             </p>
           </div>
           <img
