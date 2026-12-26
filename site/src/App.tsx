@@ -31,7 +31,7 @@ export function App() {
           <nav aria-label="Primary" className="flex flex-wrap items-center gap-1.5">
             {[
               { href: "#features", label: "Features", active: true },
-              { href: "#how-it-works", label: "How it works", active: false },
+              { href: "#guide", label: "Setup guide", active: false },
               { href: "#download", label: "Download", active: false },
               { href: "#faq", label: "FAQ", active: false },
             ].map((link) => (
@@ -125,37 +125,95 @@ export function App() {
           </div>
         </section>
 
-        {/* Three numbered steps */}
-        <section id="how-it-works" className="space-y-6">
-          <h2 className="text-2xl tracking-tight">
-            <span className="font-sans font-bold">How it works.</span>{" "}
-            <span className="font-serif font-normal">Pair once in under two minutes.</span>
-          </h2>
+        {/* Step-by-step Setup Guide with Screenshots */}
+        <section id="guide" className="space-y-8">
+          <div className="space-y-2">
+            <h2 className="text-2xl tracking-tight">
+              <span className="font-sans font-bold">Setup guide.</span>{" "}
+              <span className="font-serif font-normal">From download to connected in 5 simple steps.</span>
+            </h2>
+            <p className="text-sm text-[#5e5d59]">
+              Follow these steps once — after pairing, your laptop runs quietly in the background every time you turn it on.
+            </p>
+          </div>
 
-          <div className="grid gap-6 md:grid-cols-3">
-            {[
-              {
-                num: "01",
-                title: "Install on Windows 11",
-                body: "Run the Leash installer to start the 24/7 Rust background service and desktop app.",
-              },
-              {
-                num: "02",
-                title: "Enter relay details",
-                body: "Connect your Cloudflare Worker relay URL and token, or choose local network only.",
-              },
-              {
-                num: "03",
-                title: "Scan the QR code",
-                body: "Scan the 2-minute pairing code from Leash on Android and approve your phone.",
-              },
-            ].map((step) => (
-              <div key={step.num} className="leash-card p-6 space-y-2">
-                <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP {step.num}</div>
-                <h3 className="text-base font-semibold text-[#141413]">{step.title}</h3>
-                <p className="text-sm text-[#5e5d59] leading-relaxed">{step.body}</p>
+          <div className="space-y-6">
+            {/* Step 1 */}
+            <div className="leash-card p-6 space-y-2">
+              <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 01 · DOWNLOAD</div>
+              <h3 className="text-base font-semibold text-[#141413]">Download the Windows installer &amp; Android APK</h3>
+              <p className="text-sm text-[#5e5d59] leading-relaxed">
+                On your Windows 11 laptop, click <strong className="text-[#141413]">Download for Windows</strong> (<code className="text-[#141413]">laptopcontrol-installer.exe</code>). On your Android phone, click <strong className="text-[#141413]">Download for Android</strong> (<code className="text-[#141413]">app-debug.apk</code>) and allow &ldquo;Install unknown apps&rdquo; if prompted.
+              </p>
+            </div>
+
+            {/* Step 2 */}
+            <div className="leash-card p-6 space-y-2">
+              <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 02 · INSTALL ON WINDOWS 11</div>
+              <h3 className="text-base font-semibold text-[#141413]">Run the installer &amp; click Install 24/7</h3>
+              <p className="text-sm text-[#5e5d59] leading-relaxed">
+                Open <code className="text-[#141413]">laptopcontrol-installer.exe</code>, click <strong className="text-[#141413]">Install 24/7</strong>, and accept the Windows UAC prompt. Leash installs its background service, adds a private firewall rule, and starts silently in your system tray when Windows boots.
+              </p>
+            </div>
+
+            {/* Step 3 */}
+            <div className="leash-card p-6 grid gap-6 md:grid-cols-[1fr_340px] items-center">
+              <div className="space-y-2">
+                <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 03 · CONNECT RELAY OR WI-FI</div>
+                <h3 className="text-base font-semibold text-[#141413]">Enter your Cloudflare Relay (or use local Wi-Fi)</h3>
+                <p className="text-sm text-[#5e5d59] leading-relaxed">
+                  Click the Leash icon in your Windows system tray. Paste your Cloudflare Worker URL and <code className="text-[#141413]">RELAY_TOKEN</code>, then click <strong className="text-[#141413]">Connect</strong> — or choose <strong className="text-[#141413]">Use local network only</strong> if you only control your laptop on the same Wi-Fi or hotspot.
+                </p>
               </div>
-            ))}
+              <img
+                src="/guide/step1-desktop-setup.png"
+                alt="Leash Windows setup wizard showing Cloudflare relay details"
+                className="w-full rounded-xl border border-[#dedcd1]"
+                loading="lazy"
+              />
+            </div>
+
+            {/* Step 4 */}
+            <div className="leash-card p-6 grid gap-6 md:grid-cols-[1fr_220px] items-center">
+              <div className="space-y-2">
+                <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 04 · SCAN QR CODE</div>
+                <h3 className="text-base font-semibold text-[#141413]">Pair your Android phone in one scan</h3>
+                <p className="text-sm text-[#5e5d59] leading-relaxed">
+                  Open <strong className="text-[#141413]">Leash</strong> on Android, tap <strong className="text-[#141413]">Scan laptop QR</strong>, and point your camera at the QR code shown on Windows. Approve the phone on your laptop if prompted — your phone generates a hardware Keystore key locked to your fingerprint.
+                </p>
+              </div>
+              <img
+                src="/guide/step2-phone-welcome.png"
+                alt="Leash Android welcome and QR pairing screen"
+                className="mx-auto w-44 rounded-2xl border border-[#dedcd1]"
+                loading="lazy"
+              />
+            </div>
+
+            {/* Step 5 */}
+            <div className="leash-card p-6 space-y-5">
+              <div className="space-y-2">
+                <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">STEP 05 · CONTROL ANYWHERE</div>
+                <h3 className="text-base font-semibold text-[#141413]">Unlock with fingerprint &amp; manage your laptop</h3>
+                <p className="text-sm text-[#5e5d59] leading-relaxed">
+                  Every time you open Leash on Android, unlock with your fingerprint. View live CPU, RAM, and battery, trigger <strong className="text-[#141413]">Lock</strong>, <strong className="text-[#141413]">Sleep</strong>, <strong className="text-[#141413]">Restart</strong>, or <strong className="text-[#141413]">Shutdown</strong>, and capture or review webcam photos.
+                </p>
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 max-w-md">
+                <img
+                  src="/guide/step3-phone-home.png"
+                  alt="Leash Android Home screen with live telemetry and power controls"
+                  className="w-full rounded-2xl border border-[#dedcd1]"
+                  loading="lazy"
+                />
+                <img
+                  src="/guide/step4-phone-camera.png"
+                  alt="Leash Android Camera screen with manual and wrong-password photos"
+                  className="w-full rounded-2xl border border-[#dedcd1]"
+                  loading="lazy"
+                />
+              </div>
+            </div>
           </div>
         </section>
 
