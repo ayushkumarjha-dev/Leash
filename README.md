@@ -1,143 +1,168 @@
 <div align="center">
-  <img src="design/leash-logo.svg" alt="Leash: Laptop Control" width="220" />
+  <img src="design/leash-logo.svg" alt="Leash" width="200" />
+  <br />
+  <h3>Your laptop, always within reach.</h3>
+  <p>Control your own Windows 11 laptop from your Android phone, nearby or far away.</p>
 
-  <h3>Your laptop, in your hand.</h3>
   <p>
-    Control, monitor, and protect your Windows 11 laptop from Android over local Wi-Fi or a Cloudflare Worker relay — backed by hardware Keystore signing and a 24/7 Rust Windows service.
+    <img src="https://img.shields.io/badge/Rust-laptop-141413?style=flat-square" alt="Rust laptop" />
+    <img src="https://img.shields.io/badge/Kotlin-Android-30302e?style=flat-square" alt="Kotlin Android" />
+    <img src="https://img.shields.io/badge/Cloudflare-relay-5e5d59?style=flat-square" alt="Cloudflare relay" />
+    <img src="https://img.shields.io/badge/status-in%20development-87867f?style=flat-square" alt="Status: in development" />
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-141413?style=flat-square" alt="Android Kotlin Compose" />
-    <img src="https://img.shields.io/badge/Windows%2011-Rust%20%2B%20Tauri%20v2-141413?style=flat-square" alt="Windows 11 Rust Tauri" />
-    <img src="https://img.shields.io/badge/Relay-Cloudflare%20Workers-141413?style=flat-square" alt="Cloudflare Workers" />
-    <img src="https://img.shields.io/badge/Web-React%20%2B%20Vite%20%2B%20Tailwind-141413?style=flat-square" alt="React Vite Tailwind" />
+    <a href="#-features">Features</a> ·
+    <a href="#-architecture">Architecture</a> ·
+    <a href="#-project-structure">Structure</a> ·
+    <a href="#-getting-started">Setup</a> ·
+    <a href="#-security">Security</a>
   </p>
 </div>
 
+> **Note:** Leash is in active development. The Tauri desktop UI (`desktop/`) and download site (`site/`) currently run on mock data while the Rust background service (`agent/`), Cloudflare Worker (`relay/`), and Android app (`android/`) are implemented and unit-tested.
+
 ---
 
-## Architecture Overview
+## ✨ Features
 
-Leash separates **unattended system control** (Session 0 Windows Service), **interactive user-session tasks** (Session 1 desktop UI, webcam capture, lock screen, toast notices), **remote NAT traversal** (Cloudflare Worker + Durable Object outbound tunnel), and **hardware-backed mobile authorization** (Android Keystore ECDSA P-256 + `BiometricPrompt`).
+| Area | What you can do |
+| :--- | :--- |
+| **Power** | Lock, sleep, restart, shut down, timed actions |
+| **Performance** | Live CPU, RAM, battery and temperature |
+| **Camera** | Photo on tap, or after a wrong Windows password (Event ID 4625) |
+| **Security** | QR pairing and fingerprint verification (Android Keystore ECDSA P-256) |
+| **Connection** | Local Wi-Fi or hotspot (pinned TLS + mDNS), or a Cloudflare Worker relay |
+
+---
+
+## 🏗 Architecture
 
 ```mermaid
 flowchart LR
-    Phone["Android App (Kotlin + Compose)<br/>Keystore ECDSA P-256 · BiometricPrompt"]
-    CF["Cloudflare Worker + Durable Object<br/>(/relay/agent, /live, HTTPS tunnel)"]
-    Svc["Windows Service (agent-service.exe)<br/>Session 0 · Axum TLS :8443 · SQLite · AES-256-GCM"]
-    UI["Desktop App (Tauri v2 / agent-helper)<br/>Session 1 · Setup Wizard · Dashboard · Webcam"]
-    Sec["Windows Security Log<br/>Event ID 4625 Watcher"]
-
-    Phone -- "Local Wi-Fi / Hotspot<br/>Pinned TLS + mDNS" --> Svc
-    Phone -- "Remote (4G/5G/Away)<br/>HTTPS + WSS /live" --> CF
-    Svc -- "Outbound WSS /relay/agent<br/>(X-Relay-Token)" --> CF
-    Svc <-- "Loopback IPC 127.0.0.1:8444<br/>(Bearer helper.token)" --> UI
-    Sec -- "Failed Logon (30s cooldown)" --> Svc
+    subgraph Phone["Android app (Kotlin)"]
+        UI[Compose UI] --> Key[Keystore + fingerprint]
+    end
+    subgraph Cloud["Cloudflare"]
+        Relay[Worker + Durable Object]
+    end
+    subgraph Laptop["Windows 11 laptop"]
+        Service[Rust service: agent-service]
+        Helper[Session helper & Tauri UI]
+        Service <--> Helper
+        Service --> OS[Power, sensors & Event 4625]
+        Helper --> Cam[Camera and screen lock]
+    end
+    Key <-- "internet (HTTPS / WSS)" --> Relay
+    Relay <-- "outbound WSS" --> Service
+    Key <-. "local network (pinned TLS + mDNS)" .-> Service
 ```
 
-### How Requests Flow
+The background service (`agent-service`) starts at boot as a Windows Service (Session 0). The session helper (`agent-helper` / `desktop` Tauri UI) runs after sign-in (Session 1) over loopback IPC (`127.0.0.1:8444`) and handles desktop-session tasks such as webcam capture, workstation lock, and toast notices.
 
-1. **Endpoint Discovery ([ConnectionManager.kt](android/app/src/main/java/com/laptopcontrol/app/network/ConnectionManager.kt)):**
-   - Probes saved local address + mDNS (`_laptopcontrol._tcp.local.`) using **SHA-256 pinned TLS** ([PinnedTlsClient.kt](android/app/src/main/java/com/laptopcontrol/app/network/PinnedTlsClient.kt)).
-   - Automatically falls back to the **Cloudflare Worker Relay** over standard HTTPS/WSS when off the local network.
-2. **Remote Tunnel ([relay/src/index.ts](relay/src/index.ts) & [relay.rs](agent/agent-service/src/relay.rs)):**
-   - `agent-service` opens a persistent outbound WebSocket (`wss://<worker>/relay/agent`) with 20-second keep-alive pings — **zero router port forwarding** required.
-   - HTTP requests from Android are forwarded as `http_request` envelopes into `agent-service`'s Axum router; 2-second telemetry ticks stream over `wss://<worker>/live`.
-3. **Session 0 ↔ Session 1 Split ([ipc.rs](agent/agent-service/src/ipc.rs)):**
-   - `agent-service` runs 24/7 as `LocalSystem` (`LaptopControlService`) managing TLS, SQLite, power timers, Event ID 4625 monitoring, and AES-256-GCM photo storage.
-   - Because Session 0 cannot access the desktop webcam or `LockWorkStation`, the signed-in desktop helper polls `127.0.0.1:8444` with a local `helper.token` to execute workstation locks, show Windows toast notices, and capture webcam frames.
+### Pairing
 
----
-
-## Security Model
-
-| Layer | Mechanism | File(s) |
-| :--- | :--- | :--- |
-| **Pairing** | One-time QR secret (`lc://pair?...`) with short TTL & fingerprint pinning | [store.rs](agent/agent-service/src/store.rs), [QrPayloadParser.kt](android/app/src/main/java/com/laptopcontrol/app/network/QrPayloadParser.kt) |
-| **Command Auth** | Per-request ECDSA P-256 signature (`METHOD \| PATH \| TS \| NONCE \| SHA256(BODY)`) | [auth.rs](agent/agent-service/src/auth.rs), [DeviceKeyManager.kt](android/app/src/main/java/com/laptopcontrol/app/security/DeviceKeyManager.kt) |
-| **Replay Protection** | Timestamp window check + SQLite nonce deduplication | [auth.rs](agent/agent-service/src/auth.rs) |
-| **Biometric Gate** | Android Keystore key requires `BiometricPrompt` before signing sensitive commands | [BiometricHelper.kt](android/app/src/main/java/com/laptopcontrol/app/security/BiometricHelper.kt) |
-| **Relay Isolation** | `RELAY_TOKEN` only authenticates the Worker tunnel — it **cannot** issue commands | [relay/src/index.ts](relay/src/index.ts) |
-| **Photo Privacy** | Encrypted at rest with **AES-256-GCM** (`photo.key`); always displays a Windows notice | [photos.rs](agent/agent-service/src/photos.rs) |
-| **Power Allowlist** | Strict enum (`lock`, `sleep`, `restart`, `shutdown`) — no arbitrary shell execution | [power.rs](agent/agent-service/src/power.rs) |
+```mermaid
+sequenceDiagram
+    participant L as Laptop
+    participant R as Relay
+    participant P as Phone
+    L->>R: Connect with relay URL and X-Relay-Token
+    R-->>L: WebSocket connected
+    L->>L: Show QR with one-time secret & cert fingerprint
+    P->>L: Scan QR code
+    P->>R: POST /pair with device ID & ECDSA public key
+    R->>L: Forward pairing request
+    L-->>P: Paired (public key pinned in SQLite)
+```
 
 ---
 
-## API & WebSocket Surface
-
-| Endpoint | Auth | Purpose |
-| :--- | :--- | :--- |
-| `GET /health` | Public | Liveness probe (`{"status":"ok"}`) |
-| `POST /pair` | One-time token | Registers phone device ID & SPKI public key |
-| `GET /status` | Signed | Snapshot of telemetry, uptime, and scheduled power timer |
-| `GET /live` | Signed (WS) | Real-time 2-second telemetry stream |
-| `POST /power` / `DELETE /power` | Signed | Immediate or timed power action / cancel timer |
-| `POST /camera` | Signed | Queues webcam capture in Session 1 and stores encrypted JPEG |
-| `GET /photos` / `GET\|DELETE /photos/:id` | Signed | Lists, decrypts, or deletes stored snapshots |
-| `GET /activity` | Signed | Recent command and security event log |
-
----
-
-## Design System
-
-Leash uses a unified editorial palette across Android, Desktop, and Web ([design/leash-tokens.json](design/leash-tokens.json)):
-
-- **Surfaces:** Canvas `#faf9f5`, Oat Card `#f5f4ed` (`16px` radius, flat — no shadows, gradients, or blur), Strong Surface `#e8e6dc`, Hairline `#dedcd1` / `#c2c0b6`
-- **Ink & Text:** Ink `#141413`, Charcoal `#30302e`, Muted `#5e5d59`
-- **Typography:** `Inter` (UI & bold heading lead), `Source Serif 4` (editorial statements), `JetBrains Mono` (uppercase codes & timers)
-
----
-
-## Repository Structure
+## 📁 Project structure
 
 ```text
 Leash/
-├── android/      # Kotlin + Jetpack Compose Android app
-├── agent/        # Rust workspace: agent-service, agent-helper, and Windows installer
-├── desktop/      # Tauri v2 + React + TypeScript + Tailwind desktop app
-├── relay/        # Cloudflare Worker + Durable Object WebSocket relay
-├── site/         # React + TypeScript + Vite + Tailwind download website
-├── design/       # Shared design tokens, SVG logo, and favicon
-└── docs/         # Architecture notes and UI screenshots
+├── agent/                  # Rust workspace (Windows 11)
+│   ├── agent-service/      # 24/7 SCM service: Axum TLS, auth, power, telemetry, photos, relay
+│   ├── agent-helper/       # Session-1 tray helper: webcam capture, lock, notices
+│   └── installer/          # Standalone Windows 11 installer (UAC + SCM + firewall)
+├── desktop/                # Tauri v2 + React + TypeScript + Tailwind UI (mock stage)
+├── android/                # Kotlin + Jetpack Compose Android app
+│   └── app/src/main/java/com/laptopcontrol/app/{data,network,security,ui}/
+├── relay/                  # Cloudflare Worker + Durable Object WebSocket relay
+├── site/                   # React + TypeScript + Vite + Tailwind download website
+├── design/                 # Shared design tokens (leash-tokens.json), logo & favicon
+├── docs/                   # Architecture notes and UI screenshots
+└── README.md
 ```
 
 ---
 
-## Quick Start & Build Commands
+## 🚀 Getting started
 
-### 1. Cloudflare Worker Relay (`relay/`)
+You need: **Windows 11**, **Rust (MSVC)**, **Visual Studio C++ Build Tools**, **Node.js**, **Android Studio / SDK**, and a **Cloudflare** account.
+
+### Verified build & test commands
+
 ```powershell
-cd relay
+# 1. Rust service, helper & installer (7 unit tests)
+cd agent
+cargo test --workspace
+cargo build --release -p agent-service -p agent-helper
+cargo build --release -p installer
+
+# 2. Android app (unit tests + debug APK)
+cd ..\android
+.\gradlew.bat testDebugUnitTest assembleDebug
+
+# 3. Desktop UI (TypeScript + Vite)
+cd ..\desktop
+npm install
+npm run build
+
+# 4. Download website (TypeScript + Vite)
+cd ..\site
+npm install
+npm run build
+
+# 5. Cloudflare Worker relay
+cd ..\relay
 npm install
 npx wrangler login
 npx wrangler secret put RELAY_TOKEN
 npx wrangler deploy
 ```
 
-### 2. Rust Service & Installer (`agent/`)
-```powershell
-cd agent
-cargo test --workspace
-cargo build --release -p agent-service -p agent-helper
-cargo build --release -p installer
-```
+---
 
-### 3. Desktop UI (`desktop/`)
-```powershell
-cd desktop
-npm install
-npm run build
-```
+## 🔒 Security
 
-### 4. Android App (`android/`)
-```powershell
-cd android
-.\gradlew.bat testDebugUnitTest assembleDebug
-```
+- Use Leash only on devices you own.
+- Commands are signed by the paired phone's Android Keystore ECDSA P-256 key, checked against replay nonces, and encrypted in transit.
+- The Cloudflare `RELAY_TOKEN` alone cannot control the laptop.
+- Photos are encrypted at rest with AES-256-GCM (`photo.key`), and the laptop shows a Windows toast notice for every photo and remote command.
 
-### 5. Download Website (`site/`)
-```powershell
-cd site
-npm install
-npm run build
-```
+---
+
+## ⚠️ Limitations
+
+- A sleeping or powered-off laptop cannot receive commands.
+- Camera capture may not work while the Windows lock screen is active.
+- Some laptops do not expose CPU temperature sensors to `sysinfo`.
+
+---
+
+## 🗺 Roadmap
+
+- [x] UI design and mock screens (`android/`, `desktop/`, `site/` built & visually verified)
+- [x] Pairing and relay (`agent-service` pairing/replay tests + Cloudflare Worker relay)
+- [x] Power controls (`power_allowlist_schedule_and_cancel` unit test)
+- [x] Performance monitoring (`sysinfo` telemetry & WebSocket stream)
+- [x] Camera (`photos_encrypt_at_rest_cooldown_and_prune`, IPC upload tests & `nokhwa` capture)
+- [ ] Tauri desktop backend integration & unified final installer/APK release
+
+---
+
+## 📄 License
+
+No license has been chosen yet.
