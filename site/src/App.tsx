@@ -24,11 +24,59 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // Fallback for scroll-reveal when scroll-driven animations aren't supported
+  useEffect(() => {
+    const supportsNative =
+      typeof CSS !== "undefined" &&
+      CSS.supports("(animation-timeline: view()) and (animation-range: entry)");
+    const prefersMotion = window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
+    if (supportsNative || !prefersMotion) return;
+
+    const elements = Array.from(document.querySelectorAll<HTMLElement>(".scroll-reveal"));
+    elements.forEach((el) => el.classList.add("scroll-reveal-pending"));
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("scroll-reveal-visible");
+            entry.target.classList.remove("scroll-reveal-pending");
+            observer.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.12 },
+    );
+
+    elements.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [route]);
+
   const navigate = (to: PageRoute) => {
-    if (to !== route) {
+    if (to === route) return;
+
+    const applyUpdate = () => {
       window.history.pushState({}, "", to);
       setRoute(to);
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0, behavior: "auto" });
+    };
+
+    const focusHeading = () => {
+      window.requestAnimationFrame(() => {
+        document.getElementById("page-heading")?.focus();
+      });
+    };
+
+    const docWithVT = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    };
+
+    if (docWithVT.startViewTransition && window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+      const vt = docWithVT.startViewTransition(() => applyUpdate());
+      vt.finished.finally(focusHeading);
+    } else {
+      applyUpdate();
+      focusHeading();
     }
   };
 

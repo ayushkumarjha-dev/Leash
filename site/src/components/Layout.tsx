@@ -2,10 +2,13 @@ import React from "react";
 
 export type PageRoute = "/" | "/features" | "/guide" | "/download" | "/faq";
 
+export const RELEASE_VERSION = "v2.1.0";
 export const WINDOWS_DOWNLOAD_URL =
   "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Setup.exe";
 export const ANDROID_DOWNLOAD_URL =
   "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Android.apk";
+export const WINDOWS_SHA256 = "1CB188DF0AC08040956D6F94328B979393B6818AED683B9D8F130995454CC4A0";
+export const ANDROID_SHA256 = "7CDF6FD434FF406DDB11E4D65566AFEEE49890ED9925C3F7AE0321397C0211EA";
 
 export function LeashMark({ size = 28 }: { size?: number }) {
   return (
@@ -54,8 +57,15 @@ export function Layout({
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#faf9f5] text-[#141413] flex flex-col">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-lg focus:bg-[#141413] focus:px-4 focus:py-2 focus:text-xs focus:font-medium focus:text-[#faf9f5]"
+      >
+        Skip to content
+      </a>
+
       <header className="sticky top-0 z-30 border-b border-[#dedcd1] bg-[#faf9f5]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <a
             href="/"
             onClick={(e) => handleNav(e, "/")}
@@ -63,6 +73,9 @@ export function Layout({
           >
             <LeashMark size={28} />
             <span className="text-sm font-semibold text-[#141413]">Leash</span>
+            <span className="leash-mono-upper hidden sm:inline-flex items-center rounded-full bg-[#e8e6dc] px-2 py-0.5 text-[10px] font-medium text-[#30302e]">
+              {RELEASE_VERSION}
+            </span>
           </a>
 
           <nav aria-label="Primary" className="flex flex-wrap items-center gap-1">
@@ -73,6 +86,7 @@ export function Layout({
                   key={link.to}
                   href={link.to}
                   onClick={(e) => handleNav(e, link.to)}
+                  aria-current={active ? "page" : undefined}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                     active
                       ? "bg-[#e8e6dc] text-[#141413]"
@@ -87,14 +101,16 @@ export function Layout({
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-5xl flex-1 px-5 py-12 sm:py-16">{children}</main>
+      <main id="main-content" className="mx-auto w-full max-w-6xl flex-1 px-5 py-12 sm:py-16">
+        {children}
+      </main>
 
       <footer className="bg-[#141413] text-[#faf9f5]">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-xs">
-          <div className="flex items-center gap-2.5">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-semibold">Leash: Laptop Control</span>
             <span className="text-[#c2c0b6]">·</span>
-            <span className="text-[#c2c0b6]">Windows 11, Android, Cloudflare Workers</span>
+            <span className="text-[#c2c0b6]">{RELEASE_VERSION} · Windows 11, Android &amp; Cloudflare Workers</span>
           </div>
           <div className="flex flex-wrap items-center gap-4 text-[#c2c0b6]">
             {navLinks.map((link) => (

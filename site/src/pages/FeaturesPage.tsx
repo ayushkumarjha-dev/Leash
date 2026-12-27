@@ -3,23 +3,34 @@ import {
   Camera,
   Cloud,
   Fingerprint,
-  Lock,
+  Laptop,
+  Pause,
+  Play,
   Power,
   ShieldCheck,
+  Smartphone,
   Wifi,
 } from "lucide-react";
-import { PageRoute } from "../components/Layout";
+import { useEffect, useState } from "react";
+import { PageRoute, RELEASE_VERSION } from "../components/Layout";
 
 export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }) {
+  const [pulseActive, setPulseActive] = useState(true);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    if (mq.matches) setPulseActive(false);
+  }, []);
+
   const pillars = [
     {
       icon: <Power className="h-5 w-5 text-[#141413]" />,
       title: "Power controls",
       summary: "Immediate Lock and Sleep, plus press-and-hold Restart, Shutdown, and cancellable Timers.",
       bullets: [
-        "Strict allow-list in Rust — no arbitrary shell commands are ever accepted.",
+        "Strict allow-list in Rust — arbitrary shell commands are never accepted.",
         "Workstation lock executes in the signed-in desktop session over loopback IPC.",
-        "Timed Restart or Shutdown shows a live countdown on your phone and can be cancelled anytime.",
+        "Sending, Done, and Failed states with Retry and double-submit protection on Android.",
       ],
     },
     {
@@ -28,8 +39,8 @@ export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }
       summary: "Real-time CPU, RAM, battery percentage, charging state, and CPU temperature.",
       bullets: [
         "2-second live updates streamed over WebSocket from sysinfo on Windows 11.",
-        "Smooth line charts across 1, 5, and 15 minute windows.",
-        "Missing temperature sensors are reported honestly as unavailable rather than a fake zero.",
+        "Ink line charts across 1, 5, and 15 minute windows with zero mock fallback data.",
+        "Cached readings appear immediately after unlock with their saved timestamp.",
       ],
     },
     {
@@ -37,28 +48,34 @@ export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }
       title: "Camera & Event 4625 alerts",
       summary: "On-demand webcam snapshots plus automatic capture after a wrong Windows password.",
       bullets: [
-        "Every capture displays a visible Windows toast notification.",
-        "Photos are encrypted at rest on your laptop with AES-256-GCM (photo.key).",
-        "30-second cooldown prevents duplicate Event ID 4625 captures.",
+        "Every capture displays a visible Windows toast notification on the laptop.",
+        "Encrypted at rest with AES-256-GCM; 30-second cooldown prevents duplicate Event 4625 bursts.",
+        "Date-grouped gallery, pinch-zoom swipe viewer, multi-select delete, and offline Pending delete queue.",
       ],
     },
     {
       icon: <Fingerprint className="h-5 w-5 text-[#141413]" />,
-      title: "Hardware Keystore & Fingerprint",
-      summary: "Every remote command is gated by Android biometric verification and signed.",
+      title: "Hardware Keystore & Single-Phone Lock",
+      summary: "One paired phone only, Argon2id PIN lock on Windows, and biometric verification on Android.",
       bullets: [
-        "ECDSA P-256 private key lives inside Android Keystore hardware.",
-        "Every request carries a timestamp and unique nonce to block replay attacks.",
-        "Fingerprint unlock required on app launch and before sensitive actions.",
+        "ECDSA P-256 signing key stays in Android Keystore; replay nonces block reused requests.",
+        "60-second QR codes invalidate old tokens immediately on rotation.",
+        "Backend rejects extra pairings (409 ALREADY_PAIRED) and locks PIN after 5 wrong tries.",
       ],
     },
   ];
 
   return (
     <div className="space-y-14">
-      <section className="space-y-4">
-        <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">FEATURES &amp; ARCHITECTURE</div>
-        <h1 className="max-w-3xl text-3xl sm:text-4xl tracking-tight leading-[1.15]">
+      <section className="hero-enter space-y-4">
+        <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">
+          FEATURES &amp; ARCHITECTURE · {RELEASE_VERSION}
+        </div>
+        <h1
+          id="page-heading"
+          tabIndex={-1}
+          className="max-w-3xl text-3xl sm:text-4xl tracking-tight leading-[1.15] outline-none"
+        >
           <span className="font-sans font-bold">Built for control.</span>{" "}
           <span className="font-serif font-normal">
             Every command is signed by your phone and verified on your laptop.
@@ -66,7 +83,87 @@ export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }
         </h1>
       </section>
 
-      <section className="grid gap-6 md:grid-cols-2">
+      {/* Animated Architecture Diagram */}
+      <section className="hero-enter-delay leash-card p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dedcd1] pb-3">
+          <div>
+            <div className="leash-mono-upper text-[11px] font-medium text-[#5e5d59]">
+              CONNECTION TOPOLOGY
+            </div>
+            <h2 className="text-base font-semibold text-[#141413]">
+              Encrypted relay or direct local Wi-Fi
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPulseActive((v) => !v)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#dedcd1] bg-[#faf9f5] px-3 text-xs font-medium text-[#141413] hover:bg-[#e8e6dc] transition cursor-pointer"
+          >
+            {pulseActive ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {pulseActive ? "Pause" : "Play"}
+          </button>
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-[1fr_auto_1fr_auto_1fr] items-center">
+          <div className="rounded-xl border border-[#dedcd1] bg-[#faf9f5] p-4 space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
+              <Smartphone className="h-4 w-4" />
+              Android App
+            </div>
+            <p className="text-xs text-[#5e5d59]">
+              Keystore ECDSA P-256 + fingerprint prompt before sensitive commands.
+            </p>
+          </div>
+
+          <div className="flex md:flex-col items-center justify-center gap-1.5 text-[10px] text-[#5e5d59]">
+            <span
+              className={`h-2 w-2 rounded-full bg-[#1f6e43] signal-dot ${
+                pulseActive ? "" : "paused"
+              }`}
+            />
+            <span className="leash-mono-upper">HTTPS / WS</span>
+          </div>
+
+          <div className="rounded-xl border border-[#dedcd1] bg-[#e8e6dc] p-4 space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
+              <Cloud className="h-4 w-4" />
+              Cloudflare Worker
+            </div>
+            <p className="text-xs text-[#5e5d59]">
+              Durable Object relay over outbound WebSocket. RELAY_TOKEN alone cannot send commands.
+            </p>
+          </div>
+
+          <div className="flex md:flex-col items-center justify-center gap-1.5 text-[10px] text-[#5e5d59]">
+            <span
+              className={`h-2 w-2 rounded-full bg-[#141413] signal-dot ${
+                pulseActive ? "" : "paused"
+              }`}
+            />
+            <span className="leash-mono-upper">OUTBOUND</span>
+          </div>
+
+          <div className="rounded-xl border border-[#dedcd1] bg-[#faf9f5] p-4 space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
+              <Laptop className="h-4 w-4" />
+              Windows 11
+            </div>
+            <p className="text-xs text-[#5e5d59]">
+              LeashService.exe verifies signatures + nonces; Leash.exe handles session UI &amp; camera.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 rounded-xl border border-[#dedcd1] bg-[#faf9f5] px-4 py-2.5 text-xs text-[#5e5d59]">
+          <Wifi className="h-4 w-4 shrink-0 text-[#141413]" />
+          <span>
+            <strong className="text-[#141413]">Local Wi-Fi fallback:</strong> discovers{" "}
+            <code className="text-[#141413]">_laptopcontrol._tcp.local.</code> via mDNS and connects directly over pinned TLS port 8443 without internet.
+          </span>
+        </div>
+      </section>
+
+      <section className="scroll-reveal grid gap-6 md:grid-cols-2">
         {pillars.map((item) => (
           <div key={item.title} className="leash-card p-6 space-y-4">
             <div className="flex items-center gap-2.5">
@@ -76,57 +173,30 @@ export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }
             <p className="text-sm text-[#30302e] font-medium">{item.summary}</p>
             <ul className="space-y-2 border-t border-[#dedcd1] pt-3 text-sm text-[#5e5d59]">
               {item.bullets.map((b) => (
-                <li key={b} className="leading-relaxed">• {b}</li>
+                <li key={b} className="leading-relaxed">
+                  • {b}
+                </li>
               ))}
             </ul>
           </div>
         ))}
       </section>
 
-      {/* Connection Modes */}
-      <section className="space-y-6">
-        <h2 className="text-2xl tracking-tight">
-          <span className="font-sans font-bold">Two connection paths.</span>{" "}
-          <span className="font-serif font-normal">Automatic switching with zero port forwarding.</span>
-        </h2>
-
-        <div className="grid gap-6 md:grid-cols-2">
-          <div className="border-t border-[#dedcd1] pt-4 space-y-2">
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <Wifi className="h-4 w-4" />
-              Local Wi-Fi or Hotspot
-            </div>
-            <p className="text-sm text-[#5e5d59] leading-relaxed">
-              Discovers your laptop via mDNS (<code className="text-[#141413]">_laptopcontrol._tcp.local.</code>) and connects directly over HTTPS port 8443 using SHA-256 certificate pinning — works without internet.
-            </p>
-          </div>
-          <div className="border-t border-[#dedcd1] pt-4 space-y-2">
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <Cloud className="h-4 w-4" />
-              Cloudflare Worker Relay
-            </div>
-            <p className="text-sm text-[#5e5d59] leading-relaxed">
-              Your laptop opens an outbound WebSocket to a Cloudflare Worker + Durable Object. When you are on mobile data or away from home, your phone connects through the relay seamlessly.
-            </p>
-          </div>
+      <div className="scroll-reveal leash-card p-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <ShieldCheck className="h-5 w-5 text-[#141413]" />
+          <span className="text-sm text-[#30302e]">
+            Ready to install Leash {RELEASE_VERSION} on your laptop and phone?
+          </span>
         </div>
-
-        <div className="leash-card p-6 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <ShieldCheck className="h-5 w-5 text-[#141413]" />
-            <span className="text-sm text-[#30302e]">
-              Ready to set up Leash on your laptop and phone?
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => navigate("/guide")}
-            className="leash-btn-primary cursor-pointer"
-          >
-            Open 5-step setup guide
-          </button>
-        </div>
-      </section>
+        <button
+          type="button"
+          onClick={() => navigate("/guide")}
+          className="leash-btn-primary cursor-pointer"
+        >
+          Open 5-step setup guide
+        </button>
+      </div>
     </div>
   );
 }
