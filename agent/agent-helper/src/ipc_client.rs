@@ -8,14 +8,10 @@ const DEFAULT_IPC_PORT: u16 = 8444;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HelperDeviceView {
-    pub device_id: String,
     pub device_name: String,
     #[serde(default)]
     pub device_model: String,
-    #[serde(default)]
-    pub paired_at: i64,
     pub last_seen: i64,
-    pub key_preview: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -23,10 +19,6 @@ pub struct ActivityEntryDto {
     pub id: i64,
     pub title: String,
     pub detail: String,
-    #[allow(dead_code)]
-    pub timestamp: i64,
-    #[allow(dead_code)]
-    pub is_alert: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

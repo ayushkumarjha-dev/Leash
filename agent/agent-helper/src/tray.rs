@@ -1,6 +1,9 @@
-//! Dynamic RGBA icon generators for the Windows system tray icon.
+//! System tray icon using the exact Leash logo (`assets/leash-32.rgba`)
+//! with a compact status dot for Online / Paused / Offline.
 
 use tray_icon::Icon;
+
+const LEASH_ICON_32_RGBA: &[u8] = include_bytes!("../../assets/leash-32.rgba");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayStatus {
@@ -12,9 +15,9 @@ pub enum TrayStatus {
 impl TrayStatus {
     pub fn dot_rgb(self) -> [u8; 3] {
         match self {
-            TrayStatus::Online => [0x3D, 0xDC, 0x97],
-            TrayStatus::Paused => [0xFF, 0xB8, 0x4D],
-            TrayStatus::Offline => [0xFF, 0x5C, 0x6C],
+            TrayStatus::Online => [0x1F, 0x9D, 0x5A],
+            TrayStatus::Paused => [0xD9, 0x8A, 0x16],
+            TrayStatus::Offline => [0xC9, 0x3B, 0x32],
         }
     }
 
@@ -27,68 +30,32 @@ impl TrayStatus {
     }
 }
 
-/// Generates a crisp 32x32 RGBA laptop-themed tray icon with a colored status dot.
+/// Builds a crisp 32×32 Leash logo tray icon with a tiny bottom-right status dot.
 pub fn build_tray_icon(status: TrayStatus) -> Icon {
     const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let primary = [0x4Du8, 0xA3, 0xFF];
-    let surface = [0x14u8, 0x1B, 0x23];
+    let mut rgba = LEASH_ICON_32_RGBA.to_vec();
     let dot = status.dot_rgb();
+    let ring = [0xFAu8, 0xF9, 0xF5];
 
-    let set_px = |buf: &mut [u8], x: usize, y: usize, rgb: [u8; 3], a: u8| {
-        if x < SIZE && y < SIZE {
-            let i = (y * SIZE + x) * 4;
-            buf[i] = rgb[0];
-            buf[i + 1] = rgb[1];
-            buf[i + 2] = rgb[2];
-            buf[i + 3] = a;
-        }
-    };
-
-    // Rounded dark background tile
-    for y in 2..30 {
-        for x in 2..30 {
-            let dx = if x < 6 { 6 - x } else if x > 25 { x - 25 } else { 0 };
-            let dy = if y < 6 { 6 - y } else if y > 25 { y - 25 } else { 0 };
-            if dx * dx + dy * dy <= 16 {
-                set_px(&mut rgba, x, y, surface, 255);
-            }
-        }
-    }
-
-    // Laptop screen border
-    for x in 6..26 {
-        set_px(&mut rgba, x, 8, primary, 255);
-        set_px(&mut rgba, x, 9, primary, 255);
-        set_px(&mut rgba, x, 19, primary, 255);
-        set_px(&mut rgba, x, 20, primary, 255);
-    }
-    for y in 8..21 {
-        set_px(&mut rgba, 6, y, primary, 255);
-        set_px(&mut rgba, 7, y, primary, 255);
-        set_px(&mut rgba, 24, y, primary, 255);
-        set_px(&mut rgba, 25, y, primary, 255);
-    }
-
-    // Laptop base line
-    for x in 4..28 {
-        set_px(&mut rgba, x, 23, primary, 255);
-        set_px(&mut rgba, x, 24, primary, 255);
-    }
-
-    // Status dot in top-right corner
-    let cx = 24i32;
-    let cy = 8i32;
-    for y in 0..SIZE as i32 {
-        for x in 0..SIZE as i32 {
+    let cx = 25i32;
+    let cy = 25i32;
+    for y in 18..SIZE as i32 {
+        for x in 18..SIZE as i32 {
             let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-            if d2 <= 20 {
-                set_px(&mut rgba, x as usize, y as usize, dot, 255);
-            } else if d2 <= 30 {
-                set_px(&mut rgba, x as usize, y as usize, surface, 255);
+            let i = (y as usize * SIZE + x as usize) * 4;
+            if d2 <= 16 {
+                rgba[i] = dot[0];
+                rgba[i + 1] = dot[1];
+                rgba[i + 2] = dot[2];
+                rgba[i + 3] = 255;
+            } else if d2 <= 28 {
+                rgba[i] = ring[0];
+                rgba[i + 1] = ring[1];
+                rgba[i + 2] = ring[2];
+                rgba[i + 3] = 255;
             }
         }
     }
 
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("valid 32x32 tray icon")
+    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("valid 32x32 Leash tray icon")
 }

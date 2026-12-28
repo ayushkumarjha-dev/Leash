@@ -1,22 +1,30 @@
-//! Outbound WebSocket relay client connecting `agent-service` to a Cloudflare Worker
-//! (`wss://<worker>/relay/agent`) with live status reporting and pre-save verification.
+//! Outbound WebSocket relay client connecting `LeashService` to a Cloudflare Worker
+//! (`wss://<worker>/relay/agent`) with Durable Object hibernation-friendly text pings,
+//! client-presence telemetry gating, sleep/network-change reconnect, and step timing logs.
 
 use crate::telemetry::TelemetryHub;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request};
 use axum::Router;
 use base64::Engine;
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 use tracing::{info, warn};
+
+const BACKOFF_SCHEDULE_SECS: [u64; 4] = [1, 2, 5, 10];
+const HEARTBEAT_INTERVAL_SECS: u64 = 25;
+const PONG_TIMEOUT_SECS: u64 = 12;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RelayConfig {
@@ -38,10 +46,12 @@ pub struct RelayManager {
     telemetry: TelemetryHub,
     inner: Arc<Mutex<(Option<String>, Option<JoinHandle<()>>)>>,
     status: Arc<Mutex<RelayStatusSnapshot>>,
+    reconnect_now: Arc<Notify>,
 }
 
 impl RelayManager {
     pub fn new(data_dir: PathBuf, router: Router, telemetry: TelemetryHub) -> Self {
+        let reconnect_now = Arc::new(Notify::new());
         let mgr = Self {
             data_dir: data_dir.clone(),
             router,
@@ -51,6 +61,7 @@ impl RelayManager {
                 state: "idle".to_string(),
                 error: None,
             })),
+            reconnect_now: reconnect_now.clone(),
         };
         if let Some(cfg) = load_relay_config(&data_dir) {
             mgr.apply_config(cfg);
@@ -109,6 +120,7 @@ impl RelayManager {
             self.router.clone(),
             self.telemetry.clone(),
             self.status.clone(),
+            self.reconnect_now.clone(),
         );
         guard.0 = Some(url_copy);
         guard.1 = Some(handle);
@@ -135,9 +147,14 @@ pub async fn probe_relay(relay_url: &str, relay_token: &str) -> Result<(), Strin
         req.headers_mut().insert("X-Relay-Token", val);
     }
 
+    let start = Instant::now();
     let connect_fut = tokio_tungstenite::connect_async(req);
-    match tokio::time::timeout(std::time::Duration::from_secs(8), connect_fut).await {
+    match tokio::time::timeout(Duration::from_secs(8), connect_fut).await {
         Ok(Ok((mut ws, _))) => {
+            info!(
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "Relay probe succeeded"
+            );
             let _ = ws.close(None).await;
             Ok(())
         }
@@ -149,19 +166,29 @@ pub async fn probe_relay(relay_url: &str, relay_token: &str) -> Result<(), Strin
                 Err(format!("Could not reach relay: {msg}"))
             }
         }
-        Err(_) => Err("Timed out reaching the Cloudflare relay (8s). Check the URL and internet connection.".to_string()),
+        Err(_) => Err(
+            "Timed out reaching the Cloudflare relay (8s). Check the URL and internet connection."
+                .to_string(),
+        ),
     }
 }
 
 #[derive(Debug, Deserialize)]
-struct TunnelRequest {
+struct IncomingMessage {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     method: String,
+    #[serde(default)]
     path: String,
+    #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(default)]
     body_b64: String,
+    #[serde(default)]
+    count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,39 +224,106 @@ pub fn load_relay_config(data_dir: &Path) -> Option<RelayConfig> {
     None
 }
 
+pub fn backoff_secs_for_attempt(attempt: usize) -> u64 {
+    let idx = attempt.min(BACKOFF_SCHEDULE_SECS.len() - 1);
+    BACKOFF_SCHEDULE_SECS[idx]
+}
+
+fn current_route_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
 pub fn spawn_relay_client(
     cfg: RelayConfig,
     router: Router,
     telemetry: TelemetryHub,
     status: Arc<Mutex<RelayStatusSnapshot>>,
+    reconnect_now: Arc<Notify>,
 ) -> JoinHandle<()> {
+    // Spawn lightweight sleep/wake and outbound-route-change watcher (zero network packets).
+    let notify_watcher = reconnect_now.clone();
     tokio::spawn(async move {
-        let mut backoff_secs = 2u64;
+        let mut last_wall = Utc::now().timestamp();
+        let mut last_ip = current_route_ip();
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now_wall = Utc::now().timestamp();
+            let now_ip = current_route_ip();
+            let wall_jumped = (now_wall - last_wall).abs() > 8;
+            let ip_changed = now_ip != last_ip;
+            if wall_jumped || ip_changed {
+                info!(
+                    wall_jumped,
+                    ip_changed,
+                    "Sleep/wake or network change detected — reconnecting relay immediately"
+                );
+                notify_watcher.notify_waiters();
+            }
+            last_wall = now_wall;
+            last_ip = now_ip;
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut attempt: usize = 0;
         loop {
             *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
                 state: "connecting".to_string(),
                 error: None,
             };
-            match run_once(&cfg, &router, &telemetry, &status).await {
-                Ok(()) => {
-                    backoff_secs = 2;
+            let started = Instant::now();
+            match run_once(&cfg, &router, &telemetry, &status, &reconnect_now).await {
+                Ok(connected) => {
+                    if connected {
+                        attempt = 0;
+                    }
                     *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
                         state: "offline".to_string(),
                         error: Some("Relay disconnected; reconnecting…".to_string()),
                     };
-                    warn!("Cloudflare relay disconnected; reconnecting in {backoff_secs}s");
+                    let delay = backoff_secs_for_attempt(attempt);
+                    warn!(
+                        session_ms = started.elapsed().as_millis() as u64,
+                        retry_in_secs = delay,
+                        "Cloudflare relay disconnected; reconnecting"
+                    );
+                    if !connected {
+                        attempt = attempt.saturating_add(1);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        _ = reconnect_now.notified() => {
+                            attempt = 0;
+                            info!("Immediate relay reconnect triggered");
+                        }
+                    }
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    let delay = backoff_secs_for_attempt(attempt);
                     *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
                         state: "offline".to_string(),
                         error: Some(msg.clone()),
                     };
-                    warn!("Cloudflare relay error: {msg}; retrying in {backoff_secs}s");
+                    warn!(
+                        retry_in_secs = delay,
+                        "Cloudflare relay error: {msg}"
+                    );
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        _ = reconnect_now.notified() => {
+                            attempt = 0;
+                            info!("Immediate relay reconnect triggered after error");
+                        }
+                    }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(30);
         }
     })
 }
@@ -239,7 +333,8 @@ async fn run_once(
     router: &Router,
     telemetry: &TelemetryHub,
     status: &Arc<Mutex<RelayStatusSnapshot>>,
-) -> anyhow::Result<()> {
+    reconnect_now: &Arc<Notify>,
+) -> anyhow::Result<bool> {
     let base = cfg.relay_url.trim().trim_end_matches('/');
     let ws_base = base
         .replacen("https://", "wss://", 1)
@@ -254,8 +349,15 @@ async fn run_once(
         );
     }
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req).await?;
-    info!("Connected to Cloudflare Worker relay at {base}");
+    let connect_start = Instant::now();
+    let (ws_stream, _) =
+        tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req))
+            .await
+            .map_err(|_| anyhow::anyhow!("Relay connect timeout (10s)"))??;
+    info!(
+        relay_connect_ms = connect_start.elapsed().as_millis() as u64,
+        "Connected to Cloudflare Worker relay at {base}"
+    );
     *status.lock().expect("relay status lock poisoned") = RelayStatusSnapshot {
         state: "connected".to_string(),
         error: None,
@@ -263,26 +365,49 @@ async fn run_once(
 
     let (mut write, mut read) = ws_stream.split();
     let mut rx = telemetry.subscribe();
-    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     ping_interval.tick().await;
+    let mut awaiting_pong_since: Option<Instant> = None;
+    let mut pong_deadline = tokio::time::interval(Duration::from_secs(2));
+    pong_deadline.tick().await;
+    // Only push live telemetry when at least one phone /live client is connected,
+    // allowing the Durable Object to hibernate cleanly when idle.
+    let mut active_clients: usize = 0;
 
     loop {
         tokio::select! {
+            _ = reconnect_now.notified() => {
+                let _ = write.close().await;
+                return Ok(true);
+            }
             _ = ping_interval.tick() => {
-                if write.send(Message::Ping(Vec::new())).await.is_err() {
+                // Send text "ping" so Durable Object WebSocket auto-response answers "pong"
+                // at the Cloudflare edge without waking the hibernated DO.
+                if write.send(Message::Text("ping".to_string())).await.is_err() {
                     break;
+                }
+                awaiting_pong_since = Some(Instant::now());
+            }
+            _ = pong_deadline.tick() => {
+                if let Some(sent_at) = awaiting_pong_since {
+                    if sent_at.elapsed() >= Duration::from_secs(PONG_TIMEOUT_SECS) {
+                        warn!("Relay heartbeat pong timeout ({}s); reconnecting", PONG_TIMEOUT_SECS);
+                        break;
+                    }
                 }
             }
             sample = rx.recv() => {
-                if let Ok(s) = sample {
-                    if let Ok(payload) = serde_json::to_string(&s) {
-                        let envelope = serde_json::json!({
-                            "type": "telemetry",
-                            "payload": payload,
-                        })
-                        .to_string();
-                        if write.send(Message::Text(envelope)).await.is_err() {
-                            break;
+                if active_clients > 0 {
+                    if let Ok(s) = sample {
+                        if let Ok(payload) = serde_json::to_string(&s) {
+                            let envelope = serde_json::json!({
+                                "type": "telemetry",
+                                "payload": payload,
+                            })
+                            .to_string();
+                            if write.send(Message::Text(envelope)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -290,16 +415,52 @@ async fn run_once(
             incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(tunnel_req) = serde_json::from_str::<TunnelRequest>(&text) {
-                            if tunnel_req.kind == "http_request" {
-                                let resp = dispatch_local(router.clone(), tunnel_req).await;
-                                if let Ok(json) = serde_json::to_string(&resp) {
-                                    if write.send(Message::Text(json)).await.is_err() {
-                                        break;
+                        if text == "pong" {
+                            awaiting_pong_since = None;
+                            continue;
+                        }
+                        if let Ok(msg) = serde_json::from_str::<IncomingMessage>(&text) {
+                            match msg.kind.as_str() {
+                                "clients_changed" => {
+                                    let prev = active_clients;
+                                    active_clients = msg.count;
+                                    info!(relay_clients = active_clients, "Relay client count changed");
+                                    if prev == 0 && active_clients > 0 {
+                                        let latest = telemetry.latest();
+                                        if let Ok(payload) = serde_json::to_string(&latest) {
+                                            let envelope = serde_json::json!({
+                                                "type": "telemetry",
+                                                "payload": payload,
+                                            })
+                                            .to_string();
+                                            if write.send(Message::Text(envelope)).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
+                                "http_request" => {
+                                    let req_start = Instant::now();
+                                    let path = msg.path.clone();
+                                    let resp = dispatch_local(router.clone(), msg).await;
+                                    info!(
+                                        path = %path,
+                                        status = resp.status,
+                                        relay_req_ms = req_start.elapsed().as_millis() as u64,
+                                        "Handled relayed request"
+                                    );
+                                    if let Ok(json) = serde_json::to_string(&resp) {
+                                        if write.send(Message::Text(json)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        awaiting_pong_since = None;
                     }
                     Some(Ok(Message::Ping(p))) => {
                         if write.send(Message::Pong(p)).await.is_err() {
@@ -314,10 +475,10 @@ async fn run_once(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
-async fn dispatch_local(router: Router, t: TunnelRequest) -> TunnelResponse {
+async fn dispatch_local(router: Router, t: IncomingMessage) -> TunnelResponse {
     let method = Method::from_bytes(t.method.as_bytes()).unwrap_or(Method::GET);
     let body_bytes = base64::engine::general_purpose::STANDARD
         .decode(t.body_b64.trim())
@@ -376,5 +537,19 @@ async fn dispatch_local(router: Router, t: TunnelRequest) -> TunnelResponse {
         status,
         headers,
         body_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_schedule_is_1_2_5_10() {
+        assert_eq!(backoff_secs_for_attempt(0), 1);
+        assert_eq!(backoff_secs_for_attempt(1), 2);
+        assert_eq!(backoff_secs_for_attempt(2), 5);
+        assert_eq!(backoff_secs_for_attempt(3), 10);
+        assert_eq!(backoff_secs_for_attempt(9), 10);
     }
 }

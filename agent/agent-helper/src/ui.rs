@@ -799,21 +799,25 @@ fn primary_button(
     loading: bool,
     width: f32,
 ) -> egui::Response {
-    let fill = if enabled {
-        theme::INK
+    let (fill, text_color, stroke) = if enabled {
+        (theme::INK, theme::BG, Stroke::NONE)
     } else if loading {
-        theme::INK.linear_multiply(0.65)
+        (theme::INK.linear_multiply(0.75), theme::BG, Stroke::NONE)
     } else {
-        theme::INK.linear_multiply(0.30)
+        (
+            theme::RAISED,
+            theme::MUTED,
+            Stroke::new(1.0_f32, theme::OUTLINE),
+        )
     };
     let btn = egui::Button::new(
         RichText::new(label)
             .family(theme::bold_family())
             .size(14.0)
-            .color(theme::BG),
+            .color(text_color),
     )
     .fill(fill)
-    .stroke(Stroke::NONE)
+    .stroke(stroke)
     .rounding(Rounding::same(10.0))
     .min_size(Vec2::new(width, 46.0));
     ui.add_enabled(enabled, btn)

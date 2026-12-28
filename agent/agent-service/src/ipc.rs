@@ -681,42 +681,74 @@ async fn update_relay(
     }
 }
 
-/// Best-effort discovery of the laptop's active LAN IP and Tailscale CGNAT IP (100.64.0.0/10).
+/// Best-effort discovery of the laptop's real LAN IPv4 (skipping virtual/VPN adapters
+/// like CloudflareWARP `172.16.0.2`, Tailscale, WSL, Hyper-V, VMware, VirtualBox).
 fn detect_addresses() -> (String, Option<String>) {
-    let mut local_ip: Option<String> = None;
-    let mut tailscale_ip: Option<String> = None;
+    static CACHED: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, String)>> =
+        std::sync::OnceLock::new();
+    let cache = CACHED.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(60),
+            String::new(),
+        ))
+    });
+    if let Ok(guard) = cache.lock() {
+        if guard.0.elapsed() < std::time::Duration::from_secs(15) && !guard.1.is_empty() {
+            return (guard.1.clone(), None);
+        }
+    }
 
-    // Fast UDP route trick for default outbound LAN IPv4 (sends zero packets).
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("192.0.2.1:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if let IpAddr::V4(v4) = addr.ip() {
-                    if is_tailscale_ipv4(v4) {
-                        tailscale_ip = Some(v4.to_string());
-                    } else if !v4.is_loopback() {
-                        local_ip = Some(v4.to_string());
+    let picked = detect_physical_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    if let Ok(mut guard) = cache.lock() {
+        guard.0 = std::time::Instant::now();
+        guard.1 = picked.clone();
+    }
+    (picked, None)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_physical_lan_ipv4() -> Option<String> {
+    let script = r#"
+Get-NetIPAddress -AddressFamily IPv4 |
+  Where-Object {
+    $_.IPAddress -notlike '127.*' -and
+    $_.IPAddress -notlike '169.254.*' -and
+    $_.InterfaceAlias -notmatch 'WARP|Cloudflare|Tailscale|WireGuard|vEthernet|WSL|Hyper-V|VMware|VirtualBox|Loopback|TAP|TUN|Bluetooth|Npcap'
+  } |
+  Sort-Object @{Expression={if ($_.InterfaceAlias -match 'Wi-Fi|Wireless|Ethernet') {0} else {1}}} |
+  Select-Object -First 1 -ExpandProperty IPAddress
+"#;
+    if let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let candidate = text.lines().map(str::trim).find(|l| !l.is_empty());
+            if let Some(ip_str) = candidate {
+                if let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    if !is_tailscale_ipv4(v4) && !v4.is_loopback() {
+                        return Some(v4.to_string());
                     }
                 }
             }
         }
     }
+    fallback_udp_lan_ipv4()
+}
 
-    #[cfg(target_os = "windows")]
-    if tailscale_ip.is_none() {
-        if let Ok(out) = std::process::Command::new("tailscale")
-            .args(["ip", "-4"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    tailscale_ip = Some(first.to_string());
-                }
-            }
-        }
+#[cfg(not(target_os = "windows"))]
+fn detect_physical_lan_ipv4() -> Option<String> {
+    fallback_udp_lan_ipv4()
+}
+
+fn fallback_udp_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !is_tailscale_ipv4(v4) => Some(v4.to_string()),
+        _ => None,
     }
-
-    (local_ip.unwrap_or_else(|| "127.0.0.1".to_string()), tailscale_ip)
 }
 
 fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {

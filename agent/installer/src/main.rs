@@ -21,6 +21,8 @@ const SUCCESS: Color32 = Color32::from_rgb(0x1F, 0x6E, 0x43);
 const DANGER: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
 const DANGER_BG: Color32 = Color32::from_rgb(0xF5, 0xE8, 0xE6);
 
+const LEASH_ICON_64_RGBA: &[u8] = include_bytes!("../../assets/leash-64.rgba");
+
 const INTER_REGULAR: &[u8] =
     include_bytes!("../../../android/app/src/main/res/font/inter_regular.ttf");
 const INTER_BOLD: &[u8] =
@@ -691,6 +693,11 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([520.0, 560.0])
             .with_min_inner_size([460.0, 460.0])
             .with_resizable(true)
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: LEASH_ICON_64_RGBA.to_vec(),
+                width: 64,
+                height: 64,
+            }))
             .with_title("Leash Installer"),
         ..Default::default()
     };

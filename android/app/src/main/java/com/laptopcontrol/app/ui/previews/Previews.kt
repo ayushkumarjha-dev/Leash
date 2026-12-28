@@ -10,12 +10,11 @@ import com.laptopcontrol.app.ui.screens.settings.SettingsScreen
 import com.laptopcontrol.app.ui.screens.unlock.UnlockScreen
 import com.laptopcontrol.app.ui.screens.welcome.WelcomePairingScreen
 import com.laptopcontrol.app.ui.theme.LaptopControlTheme
-import com.laptopcontrol.app.ui.theme.ThemeMode
 
 @Preview(name = "1. Onboarding", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewWelcome() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         WelcomePairingScreen(onPaired = {})
     }
 }
@@ -23,7 +22,7 @@ private fun PreviewWelcome() {
 @Preview(name = "2. Fingerprint Unlock", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewUnlock() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         UnlockScreen(onUnlocked = {})
     }
 }
@@ -31,7 +30,7 @@ private fun PreviewUnlock() {
 @Preview(name = "3. Dashboard", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewDashboard() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         HomeScreen(
             uiState = MainUiState(),
             onPowerActionClick = {},
@@ -47,7 +46,7 @@ private fun PreviewDashboard() {
 @Preview(name = "4. Performance", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewPerformance() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         PerformanceScreen(
             uiState = MainUiState(),
             onSelectRange = {},
@@ -59,7 +58,7 @@ private fun PreviewPerformance() {
 @Preview(name = "5. Camera", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewCamera() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         CameraScreen(
             uiState = MainUiState(),
             onSelectFilter = {},
@@ -74,7 +73,7 @@ private fun PreviewCamera() {
 @Preview(name = "6. Settings", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewSettings() {
-    LaptopControlTheme(ThemeMode.Light) {
+    LaptopControlTheme {
         SettingsScreen(
             uiState = MainUiState(),
             onToggleNotifications = {},

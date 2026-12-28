@@ -128,7 +128,7 @@ fun PowerConfirmBottomSheet(
                         modifier = Modifier.size(20.dp),
                     )
                     Text(
-                        text = "Your laptop will be unreachable from LaptopControl after ${action.title.lowercase()}. Waking it remotely is not supported.",
+                        text = "Your laptop will be unreachable from Leash after ${action.title.lowercase()}. Waking it remotely is not supported.",
                         style = MaterialTheme.typography.bodySmall,
                         color = ext.textPrimary,
                     )

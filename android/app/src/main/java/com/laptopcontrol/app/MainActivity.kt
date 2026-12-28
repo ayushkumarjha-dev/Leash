@@ -3,17 +3,13 @@ package com.laptopcontrol.app
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
 import com.laptopcontrol.app.security.BiometricHelper
 import com.laptopcontrol.app.security.BiometricResult
 import com.laptopcontrol.app.ui.model.UnlockState
 import com.laptopcontrol.app.ui.navigation.LaptopControlRoot
 import com.laptopcontrol.app.ui.theme.LaptopControlTheme
-import com.laptopcontrol.app.ui.theme.ThemeMode
 
 /**
  * Extends FragmentActivity so AndroidX BiometricPrompt works cleanly.
@@ -28,20 +24,10 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            var themeMode by rememberSaveable { mutableStateOf(ThemeMode.Dark) }
             val startScreen = intent.getStringExtra("start_screen")
-            val explicitTheme = intent.getStringExtra("theme")?.let {
-                runCatching { ThemeMode.valueOf(it) }.getOrNull()
-            }
-            if (explicitTheme != null && themeMode != explicitTheme) {
-                themeMode = explicitTheme
-            }
 
-            LaptopControlTheme(themeMode = themeMode) {
+            LaptopControlTheme {
                 LaptopControlRoot(
-                    themeMode = themeMode,
-                    onChangeTheme = { themeMode = it },
-                    syncThemeFromStore = explicitTheme == null,
                     explicitStartScreen = startScreen,
                     needsRelock = needsRelock.value,
                     onRelockHandled = { needsRelock.value = false },

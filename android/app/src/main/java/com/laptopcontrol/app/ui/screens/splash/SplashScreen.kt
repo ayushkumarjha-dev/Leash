@@ -26,7 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.laptopcontrol.app.ui.components.LeashGlassBackground
+import com.laptopcontrol.app.ui.components.LeashBackground
 import com.laptopcontrol.app.ui.theme.LeashCanvas
 import com.laptopcontrol.app.ui.theme.LeashInk
 import com.laptopcontrol.app.ui.theme.LeashMuted
@@ -51,7 +51,7 @@ fun SplashScreen(
         if (isPaired) onContinueToUnlock() else onContinueToWelcome()
     }
 
-    LeashGlassBackground {
+    LeashBackground {
         Column(
             modifier = Modifier
                 .fillMaxSize()

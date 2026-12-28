@@ -44,72 +44,87 @@ export default {
 };
 
 export class RelayRoom implements DurableObject {
-  private agentSocket: WebSocket | null = null;
-  private liveClients = new Set<WebSocket>();
   private pending = new Map<
     string,
     { resolve: (resp: TunnelResponse) => void; timer: ReturnType<typeof setTimeout> }
   >();
 
-  constructor(private readonly state: DurableObjectState) {}
+  constructor(private readonly state: DurableObjectState) {
+    // Allow hibernated WebSockets to answer text "ping" with "pong" at the edge
+    // without waking this Durable Object.
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  private getAgentSocket(): WebSocket | null {
+    const agents = this.state.getWebSockets("agent");
+    return agents.length > 0 ? agents[0] : null;
+  }
+
+  private notifyAgentClientCount(): void {
+    const agent = this.getAgentSocket();
+    if (!agent) return;
+    const count = this.state.getWebSockets("client").length;
+    try {
+      agent.send(JSON.stringify({ type: "clients_changed", count }));
+    } catch {
+      // Agent socket may have closed concurrently.
+    }
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // 1. Outbound WebSocket from Windows agent-service
+    // 0. Health check reports true laptop agent presence (never fake "ok" when offline).
+    if (url.pathname === "/health" && request.method === "GET") {
+      const online = this.getAgentSocket() !== null;
+      return new Response(
+        JSON.stringify({
+          status: online ? "ok" : "offline",
+          agent_online: online,
+          live_clients: this.state.getWebSockets("client").length,
+        }),
+        {
+          status: online ? 200 : 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+        },
+      );
+    }
+
+    // 1. Outbound hibernatable WebSocket from Windows LeashService
     if (url.pathname === "/relay/agent" && request.headers.get("Upgrade") === "websocket") {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.accept();
 
-      if (this.agentSocket) {
+      for (const old of this.state.getWebSockets("agent")) {
         try {
-          this.agentSocket.close(1000, "Replaced by newer agent session");
+          old.close(1000, "Replaced by newer agent session");
         } catch {}
       }
-      this.agentSocket = server;
 
-      server.addEventListener("message", (evt) => {
-        if (typeof evt.data !== "string") return;
-        let msg: Record<string, unknown>;
+      this.state.acceptWebSocket(server, ["agent"]);
+      // Inform newly connected agent whether any phone is actively watching right now.
+      const count = this.state.getWebSockets("client").length;
+      if (count > 0) {
         try {
-          msg = JSON.parse(evt.data);
-        } catch {
-          return;
-        }
-
-        if (msg.type === "http_response" && typeof msg.id === "string") {
-          const entry = this.pending.get(msg.id);
-          if (entry) {
-            clearTimeout(entry.timer);
-            this.pending.delete(msg.id);
-            entry.resolve(msg as unknown as TunnelResponse);
-          }
-        } else if (msg.type === "telemetry" && typeof msg.payload === "string") {
-          for (const ws of this.liveClients) {
-            try {
-              ws.send(msg.payload);
-            } catch {
-              this.liveClients.delete(ws);
-            }
-          }
-        }
-      });
-
-      server.addEventListener("close", () => {
-        if (this.agentSocket === server) {
-          this.agentSocket = null;
-        }
-      });
+          server.send(JSON.stringify({ type: "clients_changed", count }));
+        } catch {}
+      }
 
       return new Response(null, { status: 101, webSocket: client });
     }
 
     // 2. Live WebSocket from Android phone (/live) - verify device signature via /live-auth
     if (url.pathname === "/live" && request.headers.get("Upgrade") === "websocket") {
-      if (!this.agentSocket) {
+      const agent = this.getAgentSocket();
+      if (!agent) {
         return new Response(
-          JSON.stringify({ code: "AGENT_OFFLINE", message: "Laptop agent is not connected to relay" }),
+          JSON.stringify({
+            code: "AGENT_OFFLINE",
+            message: "Laptop agent is not connected to relay",
+          }),
           { status: 503, headers: { "Content-Type": "application/json" } },
         );
       }
@@ -134,7 +149,7 @@ export class RelayRoom implements DurableObject {
             reject(new Error("Auth check timeout"));
           }, 8_000);
           this.pending.set(authCheck.id, { resolve, timer });
-          this.agentSocket!.send(JSON.stringify(authCheck));
+          agent.send(JSON.stringify(authCheck));
         });
         if (authResp.status !== 200) {
           return new Response(fromBase64(authResp.body_b64 || ""), {
@@ -144,23 +159,29 @@ export class RelayRoom implements DurableObject {
         }
       } catch {
         return new Response(
-          JSON.stringify({ code: "RELAY_AUTH_FAILED", message: "Could not verify WebSocket signature" }),
+          JSON.stringify({
+            code: "RELAY_AUTH_FAILED",
+            message: "Could not verify WebSocket signature",
+          }),
           { status: 401, headers: { "Content-Type": "application/json" } },
         );
       }
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.accept();
-      this.liveClients.add(server);
-      server.addEventListener("close", () => this.liveClients.delete(server));
+      this.state.acceptWebSocket(server, ["client"]);
+      this.notifyAgentClientCount();
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // 3. Forward signed HTTP requests from Android phone to Windows agent-service
-    if (!this.agentSocket) {
+    // 3. Forward signed HTTP requests from Android phone to Windows LeashService
+    const agent = this.getAgentSocket();
+    if (!agent) {
       return new Response(
-        JSON.stringify({ code: "AGENT_OFFLINE", message: "Laptop agent is not connected to Cloudflare relay" }),
+        JSON.stringify({
+          code: "AGENT_OFFLINE",
+          message: "Laptop agent is not connected to Cloudflare relay",
+        }),
         { status: 503, headers: { "Content-Type": "application/json" } },
       );
     }
@@ -188,7 +209,7 @@ export class RelayRoom implements DurableObject {
           reject(new Error("Relay timeout waiting for laptop agent"));
         }, 15_000);
         this.pending.set(reqId, { resolve, timer });
-        this.agentSocket!.send(JSON.stringify(tunnelReq));
+        agent.send(JSON.stringify(tunnelReq));
       });
 
       const respBytes = fromBase64(tunnelResp.body_b64 || "");
@@ -204,6 +225,56 @@ export class RelayRoom implements DurableObject {
         }),
         { status: 504, headers: { "Content-Type": "application/json" } },
       );
+    }
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") return;
+    const tags = this.state.getTags(ws);
+    if (!tags.includes("agent")) return;
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(message);
+    } catch {
+      return;
+    }
+
+    if (msg.type === "http_response" && typeof msg.id === "string") {
+      const entry = this.pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(msg.id);
+        entry.resolve(msg as unknown as TunnelResponse);
+      }
+    } else if (msg.type === "telemetry" && typeof msg.payload === "string") {
+      const clients = this.state.getWebSockets("client");
+      for (const c of clients) {
+        try {
+          c.send(msg.payload);
+        } catch {
+          try {
+            c.close(1011, "Client send failed");
+          } catch {}
+        }
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, _code: number, _reason: string): Promise<void> {
+    const tags = this.state.getTags(ws);
+    if (tags.includes("client")) {
+      this.notifyAgentClientCount();
+    }
+  }
+
+  async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    const tags = this.state.getTags(ws);
+    try {
+      ws.close(1011, "WebSocket error");
+    } catch {}
+    if (tags.includes("client")) {
+      this.notifyAgentClientCount();
     }
   }
 }

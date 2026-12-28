@@ -4,9 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -17,7 +21,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -26,8 +32,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.laptopcontrol.app.ui.MainViewModel
 import com.laptopcontrol.app.ui.components.LaptopBottomNavBar
-import com.laptopcontrol.app.ui.components.LaptopLogo
-import com.laptopcontrol.app.ui.components.LeashGlassBackground
+import com.laptopcontrol.app.ui.components.LeashBackground
 import com.laptopcontrol.app.ui.components.MainTab
 import com.laptopcontrol.app.ui.model.PowerAction
 import com.laptopcontrol.app.ui.model.UnlockState
@@ -41,7 +46,7 @@ import com.laptopcontrol.app.ui.screens.splash.SplashScreen
 import com.laptopcontrol.app.ui.screens.unlock.UnlockScreen
 import com.laptopcontrol.app.ui.screens.welcome.WelcomePairingScreen
 import com.laptopcontrol.app.ui.theme.LeashCanvas
-import com.laptopcontrol.app.ui.theme.ThemeMode
+import com.laptopcontrol.app.ui.theme.LeashInk
 import kotlinx.coroutines.launch
 
 object Routes {
@@ -52,9 +57,6 @@ object Routes {
 
 @Composable
 fun LaptopControlRoot(
-    themeMode: ThemeMode,
-    onChangeTheme: (ThemeMode) -> Unit,
-    syncThemeFromStore: Boolean = true,
     explicitStartScreen: String? = null,
     needsRelock: Boolean = false,
     onRelockHandled: () -> Unit = {},
@@ -73,7 +75,19 @@ fun LaptopControlRoot(
                 .background(LeashCanvas),
             contentAlignment = Alignment.Center,
         ) {
-            LaptopLogo(size = 72.dp)
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(LeashInk),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "L",
+                    style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Bold),
+                    color = LeashCanvas,
+                )
+            }
         }
         return
     }
@@ -109,6 +123,14 @@ fun LaptopControlRoot(
         }
     }
 
+    // Pre-connect unauthenticated endpoint race immediately on app launch
+    // (zero protected data or signed requests before fingerprint succeeds).
+    LaunchedEffect(loadedConfig.isPaired, loadedConfig.certFingerprint) {
+        if (loadedConfig.isPaired && loadedConfig.certFingerprint.isNotBlank()) {
+            vm.prewarmConnection(loadedConfig)
+        }
+    }
+
     // Re-lock after returning from background.
     LaunchedEffect(needsRelock) {
         if (needsRelock && currentRoute != Routes.Unlock && currentRoute != Routes.Welcome) {
@@ -136,7 +158,7 @@ fun LaptopControlRoot(
         }
     }
 
-    LeashGlassBackground {
+    LeashBackground {
         Scaffold(
             containerColor = Color.Transparent,
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -193,12 +215,15 @@ fun LaptopControlRoot(
                 composable(Routes.Unlock) {
                     UnlockScreen(
                         onRequestSystemBiometric = onRequestSystemBiometric?.let { handler ->
-                            { callback -> handler("Unlock Leash", callback) }
+                            { callback ->
+                                vm.markBiometricStarted()
+                                handler("Unlock Leash", callback)
+                            }
                         },
                         onUnlocked = {
                             if (loadedConfig.isPaired && loadedConfig.certFingerprint.isNotBlank()) {
                                 vm.hydrateCachedTelemetry(loadedConfig)
-                                vm.connectLive(loadedConfig)
+                                vm.connectLive(loadedConfig, fromUnlock = true)
                             }
                             navController.navigate(MainTab.Home.route) {
                                 popUpTo(Routes.Unlock) { inclusive = true }

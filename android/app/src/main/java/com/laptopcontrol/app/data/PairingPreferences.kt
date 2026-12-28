@@ -11,7 +11,6 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.laptopcontrol.app.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -37,7 +36,6 @@ data class PairingConfig(
     val certFingerprint: String,
     val localAddress: String,
     val tailscaleAddress: String,
-    val themeMode: ThemeMode,
     val notificationsEnabled: Boolean,
     val wrongPasswordAlertsEnabled: Boolean,
     val photoRetentionDays: Int,
@@ -53,7 +51,6 @@ class PairingPreferences(private val context: Context) {
         val CERT_FINGERPRINT = stringPreferencesKey("cert_fingerprint")
         val LOCAL_ADDRESS = stringPreferencesKey("local_address")
         val TAILSCALE_ADDRESS = stringPreferencesKey("tailscale_address")
-        val THEME_MODE = stringPreferencesKey("theme_mode")
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
         val WRONG_PW_ALERTS = booleanPreferencesKey("wrong_pw_alerts")
         val PHOTO_RETENTION_DAYS = intPreferencesKey("photo_retention_days")
@@ -74,9 +71,6 @@ class PairingPreferences(private val context: Context) {
 
     val configFlow: Flow<PairingConfig> = context.dataStore.data.map { prefs ->
         val deviceId = prefs[Keys.DEVICE_ID] ?: ""
-        val theme = prefs[Keys.THEME_MODE]?.let {
-            runCatching { ThemeMode.valueOf(it) }.getOrNull()
-        } ?: ThemeMode.Light
         val cachedAt = prefs[Keys.CACHED_AT_UNIX] ?: 0L
         val cached = if (cachedAt > 0L) {
             val tempAvail = prefs[Keys.CACHED_TEMP_AVAILABLE] ?: false
@@ -101,7 +95,6 @@ class PairingPreferences(private val context: Context) {
             certFingerprint = prefs[Keys.CERT_FINGERPRINT] ?: "",
             localAddress = prefs[Keys.LOCAL_ADDRESS] ?: "",
             tailscaleAddress = prefs[Keys.TAILSCALE_ADDRESS] ?: "",
-            themeMode = theme,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
             wrongPasswordAlertsEnabled = prefs[Keys.WRONG_PW_ALERTS] ?: true,
             photoRetentionDays = prefs[Keys.PHOTO_RETENTION_DAYS] ?: 14,
@@ -181,10 +174,6 @@ class PairingPreferences(private val context: Context) {
             prefs.remove(Keys.CACHED_AT_UNIX)
             prefs.remove(Keys.PENDING_DELETE_IDS)
         }
-    }
-
-    suspend fun setThemeMode(mode: ThemeMode) {
-        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {

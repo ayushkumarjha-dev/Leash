@@ -84,7 +84,10 @@ fun PerformanceScreen(
                     color = LeashMuted,
                 )
             }
-            OnlineStatusChip(isOnline = isOnline)
+            OnlineStatusChip(
+                isOnline = isOnline,
+                isConnecting = uiState.dataMode == ScreenDataMode.Loading,
+            )
         }
 
         if (!isOnline) {

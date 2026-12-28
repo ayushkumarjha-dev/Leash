@@ -43,9 +43,12 @@ object PinnedTlsClient {
                 // Identity is bound cryptographically to the pinned self-signed leaf certificate.
                 true
             }
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
     }
 

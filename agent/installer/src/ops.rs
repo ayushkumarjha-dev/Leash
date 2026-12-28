@@ -26,7 +26,6 @@ pub const AUMID_REG_KEY: &str =
     r"HKCU\Software\Classes\AppUserModelId\Leash.Desktop";
 pub const HKCU_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE_NAME: &str = "Leash";
-pub const LEGACY_RUN_VALUE_NAME: &str = "LaptopControlHelper";
 pub const FIREWALL_RULE_NAME: &str = "Leash HTTPS (Private)";
 pub const LEGACY_FIREWALL_RULE_NAME: &str = "LaptopControl HTTPS (Private)";
 pub const START_MENU_LINK: &str =
@@ -227,12 +226,13 @@ pub fn install_all_with_progress(
     create_shortcut(DESKTOP_LINK, &app_exe, &install_dir, &app_exe)?;
 
     // Register AppUserModelId for native Windows 11 notifications & taskbar grouping.
-    let _ = run_cmd("reg", &["add", AUMID_REG_KEY, "/v", "DisplayName", "/t", "REG_SZ", "/d", "Leash", "/f"]);
+    let aumid_key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
+    let _ = run_cmd("reg", &["add", &aumid_key, "/v", "DisplayName", "/t", "REG_SZ", "/d", "Leash", "/f"]);
     let _ = run_cmd(
         "reg",
         &[
             "add",
-            AUMID_REG_KEY,
+            &aumid_key,
             "/v",
             "IconUri",
             "/t",
@@ -244,7 +244,7 @@ pub fn install_all_with_progress(
     );
     let _ = run_cmd(
         "reg",
-        &["add", AUMID_REG_KEY, "/v", "IconBackgroundColor", "/t", "REG_SZ", "/d", "FF141413", "/f"],
+        &["add", &aumid_key, "/v", "IconBackgroundColor", "/t", "REG_SZ", "/d", "FF141413", "/f"],
     );
 
     // Register App Paths so typing "Leash" in Start / Run works everywhere.
@@ -257,8 +257,12 @@ pub fn install_all_with_progress(
         &["add", APP_PATHS_REG_KEY, "/v", "Path", "/t", "REG_SZ", "/d", &install_dir.display().to_string(), "/f"],
     );
 
-    // Sign-in startup (runs silently in background tray).
-    let _ = run_cmd("reg", &["delete", HKCU_RUN_KEY, "/v", LEGACY_RUN_VALUE_NAME, "/f"]);
+    // Clean ALL old/duplicate Leash, LaptopControl, and Niyo startup entries across
+    // Run/RunOnce (HKCU/HKLM/WOW6432Node), StartupApproved, Startup folders, and Scheduled Tasks.
+    // Only entries whose exact name or target path belongs to this app are deleted.
+    let _ = cleanup_app_startup_entries(true);
+
+    // Keep exactly one silent sign-in startup entry for the window/tray helper.
     let quoted_app = format!("\"{}\" --background", app_exe.display());
     let _ = run_cmd(
         "reg",
@@ -326,8 +330,7 @@ pub fn uninstall_all_with_progress(
             &format!("name={LEGACY_FIREWALL_RULE_NAME}"),
         ],
     );
-    let _ = run_cmd("reg", &["delete", HKCU_RUN_KEY, "/v", RUN_VALUE_NAME, "/f"]);
-    let _ = run_cmd("reg", &["delete", HKCU_RUN_KEY, "/v", LEGACY_RUN_VALUE_NAME, "/f"]);
+    let _ = cleanup_app_startup_entries(true);
     let _ = run_cmd("reg", &["delete", UNINSTALL_REG_KEY, "/f"]);
     let _ = run_cmd("reg", &["delete", LEGACY_UNINSTALL_REG_KEY, "/f"]);
     let _ = run_cmd("reg", &["delete", APP_PATHS_REG_KEY, "/f"]);
@@ -367,6 +370,111 @@ pub fn uninstall_all_with_progress(
     refresh_shell_icons();
     on_progress(1.0, "Leash and all stored data have been removed.");
     Ok(())
+}
+
+/// Removes only startup entries, StartupApproved entries, Startup-folder links, and
+/// Scheduled Tasks whose exact name or target path belongs to Leash / LaptopControl / Niyo.
+pub fn cleanup_app_startup_entries(include_current_leash: bool) -> Vec<String> {
+    let flag = if include_current_leash { "1" } else { "0" };
+    let script = r#"
+$includeLeash = $env:LEASH_REMOVE_CURRENT -eq '1'
+$exactNames = @('LaptopControlHelper','LaptopControl','Niyo','NiyoHelper','NiyoDesktop','LeashHelper')
+if ($includeLeash) { $exactNames += 'Leash' }
+$pathMarkers = @('\Program Files\Leash\','\Program Files\LaptopControl\','\Program Files\Niyo\','\agent-helper.exe','\niyo.exe')
+if ($includeLeash) { $pathMarkers += '\Leash.exe' }
+
+function Matches-App($name, $val) {
+    if ($exactNames -contains $name) { return $true }
+    if ($val) {
+        $s = [string]$val
+        foreach ($m in $pathMarkers) {
+            if ($s.IndexOf($m, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        }
+    }
+    return $false
+}
+
+$regKeys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+)
+foreach ($rk in $regKeys) {
+    if (Test-Path $rk) {
+        $props = Get-ItemProperty $rk -ErrorAction SilentlyContinue
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -like 'PS*') { continue }
+            if (Matches-App $p.Name $p.Value) {
+                Remove-ItemProperty -Path $rk -Name $p.Name -ErrorAction SilentlyContinue
+                Write-Output "REMOVED REG: $rk :: $($p.Name)"
+            }
+        }
+    }
+}
+
+$approvedKeys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+)
+foreach ($ak in $approvedKeys) {
+    if (Test-Path $ak) {
+        $props = Get-ItemProperty $ak -ErrorAction SilentlyContinue
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -like 'PS*') { continue }
+            if ($exactNames -contains $p.Name) {
+                Remove-ItemProperty -Path $ak -Name $p.Name -ErrorAction SilentlyContinue
+                Write-Output "REMOVED APPROVED: $ak :: $($p.Name)"
+            }
+        }
+    }
+}
+
+$ws = New-Object -ComObject WScript.Shell
+$folders = @(
+    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
+    'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup'
+)
+foreach ($dir in $folders) {
+    if (Test-Path $dir) {
+        foreach ($f in Get-ChildItem $dir -Filter '*.lnk' -ErrorAction SilentlyContinue) {
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+            $target = ($ws.CreateShortcut($f.FullName)).TargetPath
+            if (Matches-App $base $target) {
+                Remove-Item -Force -Path $f.FullName -ErrorAction SilentlyContinue
+                Write-Output "REMOVED STARTUP LNK: $($f.FullName)"
+            }
+        }
+    }
+}
+
+foreach ($t in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+    $hit = $exactNames -contains $t.TaskName
+    if (-not $hit) {
+        foreach ($a in $t.Actions) {
+            if (Matches-App '' $a.Execute) { $hit = $true }
+        }
+    }
+    if ($hit) {
+        Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Output "REMOVED TASK: $($t.TaskPath)$($t.TaskName)"
+    }
+}
+"#;
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("LEASH_REMOVE_CURRENT", flag)
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn stop_all_processes() {

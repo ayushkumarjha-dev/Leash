@@ -66,20 +66,27 @@ fun StatusBadge(
 @Composable
 fun OnlineStatusChip(
     isOnline: Boolean,
+    isConnecting: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val ext = LaptopTheme.colors
-    if (isOnline) {
-        StatusBadge(
-            label = "Online",
+    when {
+        isOnline -> StatusBadge(
+            label = "Live",
             icon = Icons.Outlined.CloudDone,
             tint = ext.success,
             containerColor = ext.successContainer,
             modifier = modifier,
         )
-    } else {
-        StatusBadge(
-            label = "Offline",
+        isConnecting -> StatusBadge(
+            label = "Connecting",
+            icon = Icons.Outlined.Public,
+            tint = ext.warning,
+            containerColor = ext.warningContainer,
+            modifier = modifier,
+        )
+        else -> StatusBadge(
+            label = "Laptop offline",
             icon = Icons.Outlined.CloudOff,
             tint = ext.danger,
             containerColor = ext.dangerContainer,

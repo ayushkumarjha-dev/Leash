@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.MediaStore
 import android.security.keystore.UserNotAuthenticatedException
+import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -32,7 +33,6 @@ import com.laptopcontrol.app.ui.model.PowerAction
 import com.laptopcontrol.app.ui.model.PowerActionFeedback
 import com.laptopcontrol.app.ui.model.ScreenDataMode
 import com.laptopcontrol.app.ui.model.TimedPowerState
-import com.laptopcontrol.app.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,6 +61,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeClient: LaptopApiClient? = null
     private var liveSocket: WebSocket? = null
+    private var prewarmedEndpoint: com.laptopcontrol.app.network.ResolvedEndpoint? = null
+    private var prewarmInFlight: kotlinx.coroutines.Job? = null
+    private var unlockedAtMs: Long = 0L
+    private var authStartedAtMs: Long = 0L
     private var lastCachePersistMs: Long = 0L
     private var hydratedCacheOnce = false
 
@@ -140,8 +144,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectLive(cfg: PairingConfig) {
+    fun markBiometricStarted() {
+        authStartedAtMs = System.currentTimeMillis()
+    }
+
+    /**
+     * Unauthenticated pre-connect race started immediately on launch (while the
+     * fingerprint prompt is visible). Sends ZERO signed requests, commands, or
+     * protected data before unlock succeeds.
+     */
+    fun prewarmConnection(cfg: PairingConfig) {
         if (!cfg.isPaired || cfg.certFingerprint.isBlank()) return
+        if (activeClient != null || prewarmedEndpoint != null || prewarmInFlight?.isActive == true) return
+        prewarmInFlight = viewModelScope.launch {
+            val t0 = System.currentTimeMillis()
+            val pinned = PinnedTlsClient.build(cfg.certFingerprint)
+            val resolved = ConnectionManager.raceResolve(
+                localAddress = cfg.localAddress,
+                remoteUrl = cfg.tailscaleAddress,
+                pinnedClient = pinned,
+                discoverLocal = {
+                    MdnsDiscovery.discoverFirst(
+                        context = getApplication(),
+                        expectedFingerprint = cfg.certFingerprint,
+                    )
+                },
+                upgradeScope = viewModelScope,
+                onLocalUpgrade = { localEp ->
+                    handleLocalUpgrade(localEp, cfg)
+                },
+            )
+            prewarmedEndpoint = resolved
+            Log.i(
+                "LeashTiming",
+                "prewarm_done found=${resolved != null} type=${resolved?.type?.name ?: "none"} ms=${System.currentTimeMillis() - t0}",
+            )
+        }
+    }
+
+    fun connectLive(cfg: PairingConfig, fromUnlock: Boolean = false) {
+        if (!cfg.isPaired || cfg.certFingerprint.isBlank()) return
+        if (fromUnlock) {
+            unlockedAtMs = System.currentTimeMillis()
+            if (authStartedAtMs > 0L) {
+                Log.i("LeashTiming", "auth_ms=${unlockedAtMs - authStartedAtMs}")
+            }
+        }
         viewModelScope.launch {
             val hadCached = cfg.cachedTelemetry != null
             _uiState.update {
@@ -150,31 +198,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isCachedData = hadCached && it.dataMode != ScreenDataMode.Online,
                 )
             }
-            val result = withContext(Dispatchers.IO) {
-                val deviceId = cfg.deviceId.ifBlank { prefs.getOrCreateDeviceId() }
+
+            // Await any in-flight prewarm race started while the fingerprint prompt was visible.
+            val resolveStart = System.currentTimeMillis()
+            prewarmInFlight?.join()
+            val endpoint = prewarmedEndpoint?.also { prewarmedEndpoint = null } ?: run {
                 val pinned = PinnedTlsClient.build(cfg.certFingerprint)
-                val discoveredLocal = MdnsDiscovery.discoverFirst(
-                    context = getApplication(),
-                    expectedFingerprint = cfg.certFingerprint,
-                )
-                val endpoint = ConnectionManager.resolve(
+                ConnectionManager.raceResolve(
                     localAddress = cfg.localAddress,
                     remoteUrl = cfg.tailscaleAddress,
                     pinnedClient = pinned,
-                    extraLocalCandidates = listOfNotNull(discoveredLocal),
-                ) ?: return@withContext null
-                val api = LaptopApiClient(endpoint.baseUrl, deviceId, endpoint.client)
-                Triple(api, endpoint, api.getStatus())
+                    discoverLocal = {
+                        MdnsDiscovery.discoverFirst(
+                            context = getApplication(),
+                            expectedFingerprint = cfg.certFingerprint,
+                        )
+                    },
+                    upgradeScope = viewModelScope,
+                    onLocalUpgrade = { localEp ->
+                        handleLocalUpgrade(localEp, cfg)
+                    },
+                )
             }
+            Log.i(
+                "LeashTiming",
+                "endpoint_ready type=${endpoint?.type?.name ?: "none"} wait_ms=${System.currentTimeMillis() - resolveStart}",
+            )
 
-            if (result == null) {
+            if (endpoint == null) {
                 activeClient = null
                 _uiState.update {
                     it.copy(
                         dataMode = ScreenDataMode.Offline,
                         isCachedData = cfg.cachedTelemetry != null,
                         cachedAtLabel = cfg.cachedTelemetry?.let { c -> formatCachedLabel(c.cachedAtUnix) },
-                        lastFeedbackMessage = "Laptop unreachable right now.",
+                        lastFeedbackMessage = "Laptop offline",
                         laptop = it.laptop.copy(
                             name = cfg.laptopName.ifBlank { "Laptop" },
                             isOnline = false,
@@ -183,20 +241,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                     )
                 }
+                scheduleAutoReconnect(cfg)
                 return@launch
             }
 
-            val (api, endpoint, statusResult) = result
+            val result = withContext(Dispatchers.IO) {
+                val deviceId = cfg.deviceId.ifBlank { prefs.getOrCreateDeviceId() }
+                val api = LaptopApiClient(endpoint.baseUrl, deviceId, endpoint.client)
+                val s0 = System.currentTimeMillis()
+                val statusRes = api.getStatus()
+                Log.i("LeashTiming", "status_fetch_ms=${System.currentTimeMillis() - s0} type=${endpoint.type.name}")
+                Triple(api, endpoint, statusRes)
+            }
+
+            val (api, resolvedEp, statusResult) = result
             statusResult
                 .onSuccess { json ->
                     activeClient = api
-                    applyStatusJson(json, endpoint.type, cfg)
+                    applyStatusJson(json, resolvedEp.type, cfg)
+                    if (unlockedAtMs > 0L) {
+                        Log.i(
+                            "LeashTiming",
+                            "first_data_after_unlock_ms=${System.currentTimeMillis() - unlockedAtMs} via=${resolvedEp.type.name}",
+                        )
+                        unlockedAtMs = 0L
+                    }
                     startLiveWebSocket(api)
                     flushPendingDeletes()
-                    refreshPhotos()
+                    refreshPhotos(silent = true)
                     refreshActivity()
                 }
                 .onFailure { err ->
+                    Log.w("LeashTiming", "status_fetch_err=${err.javaClass.simpleName}:${err.message}")
                     activeClient = null
                     if (isKeystoreAuthExpired(err)) {
                         _uiState.update { it.copy(needsBiometricReauth = true) }
@@ -209,14 +285,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 laptop = it.laptop.copy(
                                     name = cfg.laptopName.ifBlank { "Laptop" },
                                     isOnline = false,
-                                    connectionType = endpoint.type,
+                                    connectionType = resolvedEp.type,
                                     localAddress = cfg.localAddress,
                                     tailscaleAddress = cfg.tailscaleAddress,
                                 ),
                             )
                         }
+                        scheduleAutoReconnect(cfg)
                     }
                 }
+        }
+    }
+
+    private fun handleLocalUpgrade(
+        localEp: com.laptopcontrol.app.network.ResolvedEndpoint,
+        cfg: PairingConfig,
+    ) {
+        if (_uiState.value.laptop.connectionType == ConnectionType.Local && activeClient != null) {
+            return
+        }
+        viewModelScope.launch {
+            val deviceId = withContext(Dispatchers.IO) { cfg.deviceId.ifBlank { prefs.getOrCreateDeviceId() } }
+            val localApi = LaptopApiClient(localEp.baseUrl, deviceId, localEp.client)
+            val statusRes = withContext(Dispatchers.IO) { localApi.getStatus() }
+            statusRes.onSuccess { json ->
+                liveSocket?.close(1000, "Upgraded to Local Wi-Fi")
+                activeClient = localApi
+                applyStatusJson(json, ConnectionType.Local, cfg)
+                startLiveWebSocket(localApi)
+                Log.i("LeashTiming", "upgraded_to_local url=${localEp.baseUrl}")
+            }
+        }
+    }
+
+    private var reconnectJob: kotlinx.coroutines.Job? = null
+    private fun scheduleAutoReconnect(cfg: PairingConfig) {
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = viewModelScope.launch {
+            val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+            var attempt = 0
+            while (activeClient == null && _config.value?.isPaired == true) {
+                val d = delays[attempt.coerceAtMost(delays.lastIndex)]
+                attempt++
+                delay(d)
+                if (activeClient != null || _config.value?.isPaired != true) return@launch
+                val pinned = PinnedTlsClient.build(cfg.certFingerprint)
+                val found = ConnectionManager.raceResolve(
+                    localAddress = cfg.localAddress,
+                    remoteUrl = cfg.tailscaleAddress,
+                    pinnedClient = pinned,
+                    discoverLocal = {
+                        MdnsDiscovery.discoverFirst(
+                            context = getApplication(),
+                            expectedFingerprint = cfg.certFingerprint,
+                        )
+                    },
+                )
+                if (found != null) {
+                    prewarmedEndpoint = found
+                    connectLive(cfg, fromUnlock = false)
+                    return@launch
+                }
+            }
         }
     }
 
@@ -233,17 +363,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val pubKey = DeviceKeyManager.publicKeySpkiBase64()
                     val deviceId = prefs.getOrCreateDeviceId()
                     val pinned = PinnedTlsClient.build(payload.fingerprintSha256)
-                    val discoveredLocal = MdnsDiscovery.discoverFirst(
-                        context = getApplication(),
-                        expectedFingerprint = payload.fingerprintSha256,
-                    )
                     val relayUrl = payload.relayUrl.orEmpty()
-                    val endpoint = ConnectionManager.resolve(
-                        localAddress = discoveredLocal.orEmpty(),
+                    val endpoint = ConnectionManager.resolveForPairing(
+                        localAddress = "",
                         remoteUrl = relayUrl,
                         pinnedClient = pinned,
-                        extraLocalCandidates = listOfNotNull(discoveredLocal),
+                        discoverLocal = {
+                            MdnsDiscovery.discoverFirst(
+                                context = getApplication(),
+                                expectedFingerprint = payload.fingerprintSha256,
+                            )
+                        },
                     ) ?: error("Could not reach your laptop on Wi-Fi or Cloudflare relay.")
+                    val discoveredLocal = if (endpoint.type == ConnectionType.Local) {
+                        endpoint.baseUrl.removePrefix("https://").trimEnd('/')
+                    } else {
+                        null
+                    }
 
                     val manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar {
                         if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
@@ -278,7 +414,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         certFingerprint = payload.fingerprintSha256,
                         localAddress = resolvedLocal,
                         tailscaleAddress = relayUrl,
-                        themeMode = _config.value?.themeMode ?: ThemeMode.Light,
                         notificationsEnabled = _config.value?.notificationsEnabled ?: true,
                         wrongPasswordAlertsEnabled = _config.value?.wrongPasswordAlertsEnabled ?: true,
                         photoRetentionDays = _config.value?.photoRetentionDays ?: 14,
@@ -672,22 +807,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         liveSocket?.close(1000, "Reconnect")
         liveSocket = api.openLiveWebSocket(
             onSampleJson = { text -> applyTelemetrySampleJson(text) },
-            onClosedOrFailed = {
+            onClosedOrFailed = { reason ->
+                Log.w("LeashTiming", "ws_closed reason=$reason")
                 if (activeClient === api) {
-                    activeClient = null
-                    _uiState.update {
-                        it.copy(
-                            dataMode = ScreenDataMode.Offline,
-                            isCachedData = _config.value?.cachedTelemetry != null,
-                            cachedAtLabel = _config.value?.cachedTelemetry?.let { c -> formatCachedLabel(c.cachedAtUnix) },
-                            laptop = it.laptop.copy(isOnline = false),
-                        )
-                    }
+                    // Verify whether signed HTTP still works before flipping the dashboard Offline.
                     viewModelScope.launch {
-                        delay(3000)
                         val cfg = _config.value
-                        if (cfg != null && cfg.isPaired && cfg.certFingerprint.isNotBlank() && activeClient == null) {
-                            connectLive(cfg)
+                        val alive = withContext(Dispatchers.IO) { api.getStatus() }
+                        if (activeClient !== api) return@launch
+                        alive.onSuccess { json ->
+                            if (cfg != null) {
+                                applyStatusJson(json, _uiState.value.laptop.connectionType, cfg)
+                            }
+                            delay(2_000)
+                            if (activeClient === api) {
+                                startLiveWebSocket(api)
+                            }
+                        }.onFailure { err ->
+                            Log.w("LeashTiming", "ws_verify_failed=${err.javaClass.simpleName}:${err.message}")
+                            activeClient = null
+                            _uiState.update {
+                                it.copy(
+                                    dataMode = ScreenDataMode.Offline,
+                                    isCachedData = cfg?.cachedTelemetry != null,
+                                    cachedAtLabel = cfg?.cachedTelemetry?.let { c -> formatCachedLabel(c.cachedAtUnix) },
+                                    laptop = it.laptop.copy(isOnline = false),
+                                )
+                            }
+                            if (cfg != null && cfg.isPaired && cfg.certFingerprint.isNotBlank()) {
+                                scheduleAutoReconnect(cfg)
+                            }
                         }
                     }
                 }

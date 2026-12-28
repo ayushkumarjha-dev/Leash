@@ -108,7 +108,7 @@ fun HomeScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            OnlineStatusChip(isOnline = isOnline)
+            OnlineStatusChip(isOnline = isOnline, isConnecting = isLoading)
             ConnectionTypeChip(connectionType = laptop.connectionType)
             Spacer(modifier = Modifier.weight(1f))
             if (isOnline && laptop.uptimeLabel != "—") {
@@ -142,24 +142,14 @@ fun HomeScreen(
                     }
                     Text(
                         text = when {
-                            isLoading && uiState.cachedAtLabel != null -> "Refreshing live data · Showing ${uiState.cachedAtLabel}"
-                            isLoading -> "Refreshing live status from laptop…"
-                            uiState.cachedAtLabel != null -> "Offline · Showing ${uiState.cachedAtLabel}"
-                            else -> "Offline · Waiting for first connection"
+                            isLoading && uiState.cachedAtLabel != null -> "Connecting · Showing ${uiState.cachedAtLabel}"
+                            isLoading -> "Connecting to laptop…"
+                            uiState.cachedAtLabel != null -> "Laptop offline · Showing ${uiState.cachedAtLabel}"
+                            else -> "Laptop offline · Reconnecting automatically"
                         },
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                         color = LeashInk,
                     )
-                }
-                if (!isLoading) {
-                    OutlinedButton(
-                        onClick = onRetryConnection,
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, LeashStrongHairline),
-                    ) {
-                        Text("Retry connection", color = LeashInk)
-                    }
                 }
             }
         }
