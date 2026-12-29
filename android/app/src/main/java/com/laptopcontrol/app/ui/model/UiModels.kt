@@ -92,6 +92,8 @@ enum class UnlockState {
     Authenticating,
     Failed,
     LockedOut,
+    LockedOutPermanent,
+    NotEnrolled,
     Cancelled,
     Success,
 }
@@ -99,6 +101,7 @@ enum class UnlockState {
 enum class PairingStep {
     DeviceInfo,
     Scanning,
+    ManualEntry,
     Fingerprint,
     Connecting,
     Success,
@@ -199,10 +202,13 @@ data class MainUiState(
     val activityLog: List<ActivityLogEntry> = emptyList(),
     val notificationsEnabled: Boolean = true,
     val wrongPasswordAlertEnabled: Boolean = true,
+    val laptopSettingsLoaded: Boolean = false,
     val photoRetentionDays: Int = 14,
     val isCapturingPhoto: Boolean = false,
     val captureProgressMessage: String? = null,
     val lastCaptureError: String? = null,
+    val isPhotoSessionVerified: Boolean = false,
     val needsBiometricReauth: Boolean = false,
+    val isKeyInvalidated: Boolean = false,
     val lastFeedbackMessage: String? = null,
 )

@@ -1,6 +1,6 @@
 name = "laptopcontrol-relay"
 main = "src/index.ts"
-compatibility_date = "2024-12-01"
+compatibility_date = "2025-07-01"
 
 [durable_objects]
 bindings = [
@@ -10,3 +10,14 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelayRoom"]
+
+# Optional Worker observability (keep disabled unless actively debugging):
+# [observability]
+# enabled = false
+
+# Rate limiting (recommended in production):
+# Configure Cloudflare WAF / Rate Limiting rules for /health, /pair, /live,
+# and /relay/* at your zone/account edge, since Durable Object limits alone
+# do not protect against distributed HTTP floods before Worker invocation.
+# Never commit RELAY_TOKEN or other secrets to this file; set via:
+#   npx wrangler secret put RELAY_TOKEN

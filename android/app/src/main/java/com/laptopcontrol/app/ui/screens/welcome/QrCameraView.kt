@@ -1,6 +1,8 @@
 package com.laptopcontrol.app.ui.screens.welcome
 
+import android.os.SystemClock
 import android.util.Size
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -26,12 +28,15 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.network.QrPayloadParser
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Live CameraX preview + ML Kit QR scanner with torch control and clean reset on retry.
+ * Live CameraX preview + ML Kit QR scanner with safe parsing, error reporting,
+ * accessible PreviewView label, torch control, and clean reset on retry.
  */
 @OptIn(ExperimentalGetImage::class)
 @Composable
@@ -39,10 +44,13 @@ fun QrCameraView(
     torchEnabled: Boolean,
     scanKey: Int = 0,
     onQrScanned: (String) -> Unit,
+    onInvalidQr: () -> Unit = {},
+    onCameraError: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val emitted = remember { AtomicBoolean(false) }
+    val lastInvalidNoticeMs = remember { AtomicLong(0L) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember {
@@ -73,11 +81,16 @@ fun QrCameraView(
         factory = { ctx ->
             val previewView = PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
+                contentDescription = ctx.getString(R.string.qr_viewfinder_desc)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             }
             val providerFuture = ProcessCameraProvider.getInstance(ctx)
             providerFuture.addListener(
                 {
-                    val cameraProvider = providerFuture.get()
+                    val cameraProvider = runCatching { providerFuture.get() }.getOrElse {
+                        onCameraError("Could not start camera preview. Try entering the pairing code manually.")
+                        return@addListener
+                    }
                     val preview = Preview.Builder().build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }
@@ -105,12 +118,19 @@ fun QrCameraView(
                         )
                         scanner.process(image)
                             .addOnSuccessListener { barcodes ->
-                                val raw = barcodes
-                                    .asSequence()
-                                    .mapNotNull { it.rawValue }
-                                    .firstOrNull { QrPayloadParser.parse(it) != null }
-                                if (raw != null && emitted.compareAndSet(false, true)) {
-                                    onQrScanned(raw)
+                                val rawValues = barcodes.mapNotNull { it.rawValue }
+                                if (rawValues.isEmpty()) return@addOnSuccessListener
+                                val validRaw = rawValues.firstOrNull { value ->
+                                    runCatching { QrPayloadParser.parse(value) != null }.getOrDefault(false)
+                                }
+                                if (validRaw != null && emitted.compareAndSet(false, true)) {
+                                    onQrScanned(validRaw)
+                                } else if (!emitted.get()) {
+                                    val now = SystemClock.elapsedRealtime()
+                                    val prev = lastInvalidNoticeMs.get()
+                                    if (now - prev >= 2_000L && lastInvalidNoticeMs.compareAndSet(prev, now)) {
+                                        onInvalidQr()
+                                    }
                                 }
                             }
                             .addOnCompleteListener {
@@ -127,6 +147,8 @@ fun QrCameraView(
                             analysis,
                         )
                         cameraRef = bound
+                    }.onFailure {
+                        onCameraError("Camera unavailable on this device. You can enter the pairing code manually.")
                     }
                 },
                 ContextCompat.getMainExecutor(ctx),

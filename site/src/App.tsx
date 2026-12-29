@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Layout, PageRoute } from "./components/Layout";
+import { useEffect, useRef, useState } from "react";
+import { Layout, PageRoute, ROUTE_TITLES } from "./components/Layout";
 import { DownloadPage } from "./pages/DownloadPage";
 import { FaqPage } from "./pages/FaqPage";
 import { FeaturesPage } from "./pages/FeaturesPage";
@@ -15,11 +15,33 @@ function parseRoute(pathname: string): PageRoute {
   return "/";
 }
 
+function focusPageHeading() {
+  window.requestAnimationFrame(() => {
+    document.getElementById("page-heading")?.focus();
+  });
+}
+
 export function App() {
   const [route, setRoute] = useState<PageRoute>(() => parseRoute(window.location.pathname));
+  const [announcement, setAnnouncement] = useState("");
+  const hasMountedRef = useRef(false);
+
+  // Sync per-route document.title and announce route changes to screen readers
+  useEffect(() => {
+    const title = ROUTE_TITLES[route];
+    document.title = title;
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      return;
+    }
+    setAnnouncement(`Navigated to ${title}`);
+  }, [route]);
 
   useEffect(() => {
-    const onPop = () => setRoute(parseRoute(window.location.pathname));
+    const onPop = () => {
+      setRoute(parseRoute(window.location.pathname));
+      focusPageHeading();
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -45,7 +67,7 @@ export function App() {
           }
         }
       },
-      { threshold: 0.12 },
+      { threshold: 0 },
     );
 
     elements.forEach((el) => observer.observe(el));
@@ -61,27 +83,27 @@ export function App() {
       window.scrollTo({ top: 0, behavior: "auto" });
     };
 
-    const focusHeading = () => {
-      window.requestAnimationFrame(() => {
-        document.getElementById("page-heading")?.focus();
-      });
-    };
-
     const docWithVT = document as Document & {
       startViewTransition?: (cb: () => void) => { finished: Promise<void> };
     };
 
-    if (docWithVT.startViewTransition && window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+    if (
+      docWithVT.startViewTransition &&
+      window.matchMedia("(prefers-reduced-motion: no-preference)").matches
+    ) {
       const vt = docWithVT.startViewTransition(() => applyUpdate());
-      vt.finished.finally(focusHeading);
+      vt.finished.finally(focusPageHeading);
     } else {
       applyUpdate();
-      focusHeading();
+      focusPageHeading();
     }
   };
 
   return (
     <Layout route={route} navigate={navigate}>
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {announcement}
+      </div>
       {route === "/" && <HomePage navigate={navigate} />}
       {route === "/features" && <FeaturesPage navigate={navigate} />}
       {route === "/guide" && <GuidePage navigate={navigate} />}

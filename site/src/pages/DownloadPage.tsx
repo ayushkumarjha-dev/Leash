@@ -1,28 +1,68 @@
-import { Check, Copy, Download, Monitor, ShieldCheck, Smartphone } from "lucide-react";
-import { useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  Monitor,
+  ShieldCheck,
+  Smartphone,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import {
   ANDROID_DOWNLOAD_URL,
   ANDROID_SHA256,
+  ANDROID_SIZE,
   RELEASE_VERSION,
   WINDOWS_DOWNLOAD_URL,
   WINDOWS_SHA256,
+  WINDOWS_SIZE,
 } from "../components/Layout";
 
-export function DownloadPage() {
-  const [copied, setCopied] = useState<"win" | "android" | null>(null);
+type CopyTarget = "win" | "android";
 
-  const copyHash = async (which: "win" | "android", hash: string) => {
+export function DownloadPage() {
+  const [copyState, setCopyState] = useState<{
+    which: CopyTarget;
+    status: "copied" | "error";
+  } | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const copyHash = async (which: CopyTarget, hash: string) => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
       await navigator.clipboard.writeText(hash);
-      setCopied(which);
-      window.setTimeout(() => setCopied((prev) => (prev === which ? null : prev)), 2000);
+      setCopyState({ which, status: "copied" });
     } catch {
-      // Clipboard API unavailable
+      setCopyState({ which, status: "error" });
     }
+    timerRef.current = window.setTimeout(() => {
+      setCopyState(null);
+      timerRef.current = null;
+    }, 4500);
   };
+
+  const statusMessage =
+    copyState === null
+      ? ""
+      : copyState.status === "copied"
+        ? `${copyState.which === "win" ? "Windows" : "Android"} SHA-256 checksum copied to clipboard.`
+        : `Failed to copy ${copyState.which === "win" ? "Windows" : "Android"} SHA-256 checksum. Select and copy it manually.`;
 
   return (
     <div className="space-y-12">
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {statusMessage}
+      </div>
+
       <section className="hero-enter space-y-4">
         <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">
           RELEASES · {RELEASE_VERSION}
@@ -37,84 +77,157 @@ export function DownloadPage() {
             Verify every installer and APK with its SHA-256 checksum.
           </span>
         </h1>
+        <p className="max-w-2xl rounded-xl border border-[#7a7970] bg-[#f5f4ed] px-4 py-3 text-xs text-[#30302e] leading-relaxed">
+          <strong className="text-[#141413]">Release verification &amp; signing status:</strong>{" "}
+          Published checksums and file sizes below apply to the tagged GitHub Release{" "}
+          <code className="text-[#141413]">{RELEASE_VERSION}</code> assets. Windows binaries are currently unsigned and the Android APK is debug-signed; Authenticode code signing and release keystore signing are on the roadmap.
+        </p>
       </section>
 
       <div className="hero-enter-delay grid gap-6 md:grid-cols-2">
-        <div className="leash-card p-6 space-y-4 flex flex-col justify-between">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
+        <div className="leash-card p-6 space-y-4 flex flex-col justify-between min-w-0">
+          <div className="space-y-4 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <h2 className="text-lg font-semibold text-[#141413]">Leash for Windows 11</h2>
                 <p className="text-xs text-[#5e5d59]">
-                  {RELEASE_VERSION} · 24.48 MB · Windows 11 x64 (Native Rust UI + Service)
+                  {RELEASE_VERSION} · {WINDOWS_SIZE} · Windows 11 x64 (Native Rust UI + Service)
                 </p>
               </div>
-              <Monitor className="h-5 w-5 text-[#30302e]" />
+              <Monitor
+                className="h-5 w-5 shrink-0 text-[#30302e]"
+                aria-hidden="true"
+                focusable="false"
+              />
             </div>
             <p className="text-sm text-[#5e5d59] leading-relaxed">
-              Installs <code className="text-[#141413]">Leash.exe</code> and the 24/7 background service (<code className="text-[#141413]">LeashService.exe</code>), adds Start Menu &amp; Desktop shortcuts with embedded multi-resolution icon, configures Event ID 4625 auditing, and registers full uninstall in Windows Installed apps.
+              Installs <code className="text-[#141413]">Leash.exe</code> and the 24/7 background service (<code className="text-[#141413]">LeashService.exe</code>), adds Start Menu &amp; Desktop shortcuts with embedded multi-resolution icon, configures Event ID 4625 auditing, and registers full uninstall in Windows Installed apps. Currently unsigned.
             </p>
             <div className="border-t border-[#dedcd1] pt-3 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="leash-mono-upper text-[10px] font-medium text-[#5e5d59]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="leash-mono-upper text-xs font-medium text-[#5e5d59]">
                   SHA-256
                 </span>
                 <button
                   type="button"
                   onClick={() => copyHash("win", WINDOWS_SHA256)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#141413] hover:underline cursor-pointer"
+                  aria-label={
+                    copyState?.which === "win" && copyState.status === "copied"
+                      ? "Windows SHA-256 checksum copied"
+                      : copyState?.which === "win" && copyState.status === "error"
+                        ? "Failed to copy Windows SHA-256 checksum"
+                        : "Copy Windows SHA-256 checksum"
+                  }
+                  className={`inline-flex min-h-[24px] items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition cursor-pointer ${
+                    copyState?.which === "win" && copyState.status === "error"
+                      ? "border-[#b3261e] bg-[#f5e8e6] text-[#b3261e]"
+                      : "border-[#7a7970] bg-[#faf9f5] text-[#141413] hover:border-[#30302e] hover:bg-[#e8e6dc]"
+                  }`}
                 >
-                  {copied === "win" ? <Check className="h-3 w-3 text-[#1f6e43]" /> : <Copy className="h-3 w-3" />}
-                  {copied === "win" ? "Copied" : "Copy"}
+                  {copyState?.which === "win" && copyState.status === "copied" ? (
+                    <Check
+                      className="h-3.5 w-3.5 text-[#1f6e43]"
+                      aria-hidden="true"
+                      focusable="false"
+                    />
+                  ) : copyState?.which === "win" && copyState.status === "error" ? (
+                    <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" focusable="false" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" focusable="false" />
+                  )}
+                  {copyState?.which === "win" && copyState.status === "copied"
+                    ? "Copied"
+                    : copyState?.which === "win" && copyState.status === "error"
+                      ? "Copy failed"
+                      : "Copy"}
                 </button>
               </div>
-              <div className="leash-mono-upper text-[11px] text-[#5e5d59] break-all">
+              <div className="leash-mono-upper leash-wrap-anywhere text-xs text-[#30302e]">
                 {WINDOWS_SHA256}
               </div>
+              {copyState?.which === "win" && copyState.status === "error" && (
+                <p className="text-xs text-[#b3261e]">
+                  Clipboard unavailable. Select and copy the checksum above manually.
+                </p>
+              )}
             </div>
           </div>
           <a href={WINDOWS_DOWNLOAD_URL} className="leash-btn-primary w-full">
-            <Download className="h-4 w-4" />
-            Download Leash-Setup.exe
+            <Download className="h-4 w-4 shrink-0" aria-hidden="true" focusable="false" />
+            Download {RELEASE_VERSION} Leash-Setup.exe ({WINDOWS_SIZE})
           </a>
         </div>
 
-        <div className="leash-card p-6 space-y-4 flex flex-col justify-between">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
+        <div className="leash-card p-6 space-y-4 flex flex-col justify-between min-w-0">
+          <div className="space-y-4 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <h2 className="text-lg font-semibold text-[#141413]">Leash for Android</h2>
                 <p className="text-xs text-[#5e5d59]">
-                  {RELEASE_VERSION} · 41.72 MB · Android 8+ (API 26+) with Biometrics
+                  {RELEASE_VERSION} · {ANDROID_SIZE} · Android 8+ (API 26+) with Biometrics
                 </p>
               </div>
-              <Smartphone className="h-5 w-5 text-[#30302e]" />
+              <Smartphone
+                className="h-5 w-5 shrink-0 text-[#30302e]"
+                aria-hidden="true"
+                focusable="false"
+              />
             </div>
             <p className="text-sm text-[#5e5d59] leading-relaxed">
               Native Kotlin &amp; Jetpack Compose app with device-info consent, full-screen QR scanner with torch, fingerprint unlock, cached telemetry timestamps, swipe/pinch-zoom Camera gallery, and offline Pending delete queue. Currently debug-signed.
             </p>
             <div className="border-t border-[#dedcd1] pt-3 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="leash-mono-upper text-[10px] font-medium text-[#5e5d59]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="leash-mono-upper text-xs font-medium text-[#5e5d59]">
                   SHA-256
                 </span>
                 <button
                   type="button"
                   onClick={() => copyHash("android", ANDROID_SHA256)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#141413] hover:underline cursor-pointer"
+                  aria-label={
+                    copyState?.which === "android" && copyState.status === "copied"
+                      ? "Android SHA-256 checksum copied"
+                      : copyState?.which === "android" && copyState.status === "error"
+                        ? "Failed to copy Android SHA-256 checksum"
+                        : "Copy Android SHA-256 checksum"
+                  }
+                  className={`inline-flex min-h-[24px] items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition cursor-pointer ${
+                    copyState?.which === "android" && copyState.status === "error"
+                      ? "border-[#b3261e] bg-[#f5e8e6] text-[#b3261e]"
+                      : "border-[#7a7970] bg-[#faf9f5] text-[#141413] hover:border-[#30302e] hover:bg-[#e8e6dc]"
+                  }`}
                 >
-                  {copied === "android" ? <Check className="h-3 w-3 text-[#1f6e43]" /> : <Copy className="h-3 w-3" />}
-                  {copied === "android" ? "Copied" : "Copy"}
+                  {copyState?.which === "android" && copyState.status === "copied" ? (
+                    <Check
+                      className="h-3.5 w-3.5 text-[#1f6e43]"
+                      aria-hidden="true"
+                      focusable="false"
+                    />
+                  ) : copyState?.which === "android" && copyState.status === "error" ? (
+                    <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" focusable="false" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" focusable="false" />
+                  )}
+                  {copyState?.which === "android" && copyState.status === "copied"
+                    ? "Copied"
+                    : copyState?.which === "android" && copyState.status === "error"
+                      ? "Copy failed"
+                      : "Copy"}
                 </button>
               </div>
-              <div className="leash-mono-upper text-[11px] text-[#5e5d59] break-all">
+              <div className="leash-mono-upper leash-wrap-anywhere text-xs text-[#30302e]">
                 {ANDROID_SHA256}
               </div>
+              {copyState?.which === "android" && copyState.status === "error" && (
+                <p className="text-xs text-[#b3261e]">
+                  Clipboard unavailable. Select and copy the checksum above manually.
+                </p>
+              )}
             </div>
           </div>
           <a href={ANDROID_DOWNLOAD_URL} className="leash-btn-secondary w-full">
-            <Download className="h-4 w-4" />
-            Download Leash-Android.apk
+            <Download className="h-4 w-4 shrink-0" aria-hidden="true" focusable="false" />
+            Download {RELEASE_VERSION} Leash-Android.apk ({ANDROID_SIZE})
           </a>
         </div>
       </div>
@@ -126,36 +239,58 @@ export function DownloadPage() {
           <a
             href="https://github.com/ayushkumarjha-dev/Leash/releases/tag/v2.1.0"
             target="_blank"
-            rel="noreferrer"
-            className="text-xs font-medium text-[#141413] hover:underline"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[24px] items-center py-1 text-xs font-medium text-[#141413] hover:underline"
           >
             View full GitHub release →
+            <span className="sr-only"> (opens in a new tab)</span>
           </a>
         </div>
         <div className="grid gap-4 md:grid-cols-2 text-xs text-[#5e5d59] leading-relaxed">
-          <ul className="space-y-1.5">
-            <li>• Proper Start Menu &amp; Desktop app entry (search “Leash”, not an .exe)</li>
-            <li>• Multi-resolution Leash icon and PE metadata embedded in all binaries</li>
-            <li>• Scrollable draft Terms, live Cloudflare relay check, and Argon2id 6-digit PIN</li>
-            <li>• Complete Uninstall deletes service, shortcuts, secrets, and encrypted photos</li>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>Proper Start Menu &amp; Desktop app entry (search “Leash”, not an .exe)</li>
+            <li>Multi-resolution Leash icon and PE metadata embedded in all binaries</li>
+            <li>Scrollable draft Terms, live Cloudflare relay check, and Argon2id 6-digit PIN</li>
+            <li>Complete Uninstall deletes service, shortcuts, secrets, and encrypted photos</li>
           </ul>
-          <ul className="space-y-1.5">
-            <li>• 60-second auto-rotating QR codes invalidating old tokens immediately</li>
-            <li>• One-phone-only backend lock (409 ALREADY_PAIRED, 403 ONE_PHONE_ONLY)</li>
-            <li>• Android fingerprint-only lock screen &amp; timestamped cached dashboard values</li>
-            <li>• Date-grouped Camera gallery, swipe/zoom viewer &amp; offline Pending delete queue</li>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>60-second auto-rotating QR codes invalidating old tokens immediately</li>
+            <li>One-phone-only backend lock (409 ALREADY_PAIRED, 403 ONE_PHONE_ONLY)</li>
+            <li>Android fingerprint-only lock screen &amp; timestamped cached dashboard values</li>
+            <li>Date-grouped Camera gallery, swipe/zoom viewer &amp; offline Pending delete queue</li>
           </ul>
         </div>
       </section>
 
-      <div className="scroll-reveal leash-card p-6 space-y-3">
+      <div className="scroll-reveal leash-card p-6 space-y-4">
         <div className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
-          <ShieldCheck className="h-4 w-4" />
-          Verify checksum in PowerShell
+          <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" focusable="false" />
+          Verify checksums before installing
         </div>
-        <pre className="overflow-x-auto rounded-xl border border-[#dedcd1] bg-[#faf9f5] p-4 font-mono text-xs text-[#30302e]">
-          Get-FileHash .\Leash-Setup.exe -Algorithm SHA256
-        </pre>
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-[#30302e]">Windows PowerShell (Windows installer &amp; APK)</p>
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="PowerShell SHA-256 verification commands for Windows installer and Android APK"
+            className="overflow-x-auto rounded-xl border border-[#7a7970] bg-[#faf9f5] p-4 font-mono text-xs text-[#30302e]"
+          >
+            {`Get-FileHash .\\Leash-Setup.exe -Algorithm SHA256\nGet-FileHash .\\Leash-Android.apk -Algorithm SHA256`}
+          </pre>
+        </div>
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-[#30302e]">
+            Command Prompt (certutil) or Linux / macOS / Termux (sha256sum)
+          </p>
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="certutil and sha256sum verification commands for Android APK"
+            className="overflow-x-auto rounded-xl border border-[#7a7970] bg-[#faf9f5] p-4 font-mono text-xs text-[#30302e]"
+          >
+            {`certutil -hashfile Leash-Android.apk SHA256\nsha256sum Leash-Android.apk`}
+          </pre>
+        </div>
       </div>
     </div>
   );

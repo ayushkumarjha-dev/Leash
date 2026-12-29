@@ -1,14 +1,16 @@
 package com.laptopcontrol.app.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
@@ -29,12 +31,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.laptopcontrol.app.ui.theme.LeashCanvas
-import com.laptopcontrol.app.ui.theme.LeashHairline
+import com.laptopcontrol.app.ui.theme.LeashControlBorder
 import com.laptopcontrol.app.ui.theme.LeashInk
 import com.laptopcontrol.app.ui.theme.LeashMuted
 import com.laptopcontrol.app.ui.theme.LeashStrongSurface
+import com.laptopcontrol.app.ui.theme.Spacing
 
 enum class MainTab(
     val route: String,
@@ -59,11 +65,12 @@ fun LaptopBottomNavBar(
             .background(LeashCanvas)
             .navigationBarsPadding(),
     ) {
-        HorizontalDivider(color = LeashHairline)
+        HorizontalDivider(color = LeashControlBorder.copy(alpha = 0.4f))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .selectableGroup()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -72,16 +79,21 @@ fun LaptopBottomNavBar(
                 Column(
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = Spacing.minTouchTarget)
                         .clip(CircleShape)
                         .background(if (selected) LeashStrongSurface else Color.Transparent)
-                        .clickable { onSelectTab(tab) }
-                        .padding(vertical = 8.dp),
+                        .selectable(
+                            selected = selected,
+                            role = Role.Tab,
+                            onClick = { onSelectTab(tab) },
+                        )
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                 ) {
                     Icon(
                         imageVector = if (selected) tab.selectedIcon else tab.icon,
-                        contentDescription = tab.label,
+                        contentDescription = null,
                         tint = if (selected) LeashInk else LeashMuted,
                         modifier = Modifier.size(20.dp),
                     )
@@ -89,7 +101,9 @@ fun LaptopBottomNavBar(
                         text = tab.label,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (selected) LeashInk else LeashMuted,
-                        maxLines = 1,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }

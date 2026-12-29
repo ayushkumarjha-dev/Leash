@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Fingerprint
@@ -29,14 +31,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.ui.components.HoldToConfirmButton
 import com.laptopcontrol.app.ui.model.PowerAction
 import com.laptopcontrol.app.ui.theme.LaptopTheme
+import com.laptopcontrol.app.ui.theme.LeashControlBorder
 import com.laptopcontrol.app.ui.theme.Spacing
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -48,6 +56,7 @@ fun PowerConfirmBottomSheet(
     onConfirm: (PowerAction) -> Unit,
 ) {
     val ext = LaptopTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val accent = when {
         action.isDestructive && action == PowerAction.Shutdown -> ext.danger
         action.isDestructive || action == PowerAction.Sleep -> ext.warning
@@ -67,12 +76,14 @@ fun PowerConfirmBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.screenPadding)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -95,6 +106,7 @@ fun PowerConfirmBottomSheet(
                         text = "${action.verb}?",
                         style = MaterialTheme.typography.headlineSmall,
                         color = ext.textPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = laptopName,
@@ -116,14 +128,14 @@ fun PowerConfirmBottomSheet(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .background(ext.warningContainer)
-                        .border(1.dp, ext.warning.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .border(1.dp, LeashControlBorder, RoundedCornerShape(14.dp))
                         .padding(12.dp),
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.WarningAmber,
-                        contentDescription = "Warning",
+                        contentDescription = null,
                         tint = ext.warning,
                         modifier = Modifier.size(20.dp),
                     )
@@ -146,7 +158,7 @@ fun PowerConfirmBottomSheet(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "A fingerprint check is required before sending this command.",
+                    text = "A fingerprint or screen-lock check is required before sending this command.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ext.textTertiary,
                 )
@@ -166,7 +178,7 @@ fun PowerConfirmBottomSheet(
                     onClick = { onConfirm(action) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .heightIn(min = 52.dp),
                     shape = RoundedCornerShape(Spacing.buttonCorner),
                     colors = ButtonDefaults.buttonColors(containerColor = accent),
                 ) {
@@ -178,9 +190,9 @@ fun PowerConfirmBottomSheet(
                 onClick = onDismiss,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .heightIn(min = Spacing.minTouchTarget),
             ) {
-                Text("Cancel")
+                Text(stringResource(R.string.cancel))
             }
         }
     }

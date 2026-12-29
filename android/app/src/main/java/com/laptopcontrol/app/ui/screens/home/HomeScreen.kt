@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,8 +50,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.ui.components.ConnectionTypeChip
 import com.laptopcontrol.app.ui.components.LeashEditorialHeading
 import com.laptopcontrol.app.ui.components.OnlineStatusChip
@@ -61,16 +72,17 @@ import com.laptopcontrol.app.ui.model.ScreenDataMode
 import com.laptopcontrol.app.ui.model.TimedPowerState
 import com.laptopcontrol.app.ui.theme.LeashCanvas
 import com.laptopcontrol.app.ui.theme.LeashCardOat
-import com.laptopcontrol.app.ui.theme.LeashHairline
+import com.laptopcontrol.app.ui.theme.LeashControlBorder
 import com.laptopcontrol.app.ui.theme.LeashInk
 import com.laptopcontrol.app.ui.theme.LeashMuted
-import com.laptopcontrol.app.ui.theme.LeashStrongHairline
 import com.laptopcontrol.app.ui.theme.LeashStrongSurface
 import com.laptopcontrol.app.ui.theme.MonoFontFamily
+import com.laptopcontrol.app.ui.theme.Spacing
 import com.laptopcontrol.app.ui.theme.StatusGreen
 import com.laptopcontrol.app.ui.theme.StatusRed
 import com.laptopcontrol.app.ui.theme.tabular
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     uiState: MainUiState,
@@ -94,7 +106,6 @@ fun HomeScreen(
             .padding(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Heading + status pills
         LeashEditorialHeading(
             leadBold = "${laptop.name}.",
             statementSerif = when {
@@ -104,32 +115,34 @@ fun HomeScreen(
             },
         )
 
-        Row(
+        FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             OnlineStatusChip(isOnline = isOnline, isConnecting = isLoading)
             ConnectionTypeChip(connectionType = laptop.connectionType)
-            Spacer(modifier = Modifier.weight(1f))
             if (isOnline && laptop.uptimeLabel != "—") {
                 Text(
                     text = "Up ${laptop.uptimeLabel}",
                     style = MaterialTheme.typography.labelSmall.tabular(),
                     color = LeashMuted,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
             }
         }
 
-        // Cached / offline notice
+        // Cached / offline notice with Retry connection button (`A11Y-AND-15`)
         if (!isOnline) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(LeashCardOat)
-                    .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .border(1.dp, LeashControlBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -142,19 +155,30 @@ fun HomeScreen(
                     }
                     Text(
                         text = when {
-                            isLoading && uiState.cachedAtLabel != null -> "Connecting · Showing ${uiState.cachedAtLabel}"
-                            isLoading -> "Connecting to laptop…"
-                            uiState.cachedAtLabel != null -> "Laptop offline · Showing ${uiState.cachedAtLabel}"
-                            else -> "Laptop offline · Reconnecting automatically"
+                            isLoading && uiState.cachedAtLabel != null ->
+                                stringResource(R.string.connecting_status_cached, uiState.cachedAtLabel)
+                            isLoading -> stringResource(R.string.connecting_status)
+                            uiState.cachedAtLabel != null ->
+                                stringResource(R.string.offline_status_cached, uiState.cachedAtLabel)
+                            else -> stringResource(R.string.offline_status_reconnecting)
                         },
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                         color = LeashInk,
                     )
                 }
+                if (!isLoading) {
+                    OutlinedButton(
+                        onClick = onRetryConnection,
+                        modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, LeashControlBorder),
+                    ) {
+                        Text(stringResource(R.string.retry_connection), color = LeashInk)
+                    }
+                }
             }
         }
 
-        // Scheduled power countdown banner
         uiState.timedPower?.let { timed ->
             TimedCountdownBanner(
                 timedPower = timed,
@@ -224,10 +248,12 @@ fun HomeScreen(
                 text = "Power controls",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = LeashInk,
+                modifier = Modifier.semantics { heading() },
             )
+            val offlineHint = stringResource(R.string.power_disabled_offline)
             if (!isOnline) {
                 Text(
-                    text = "Power buttons are disabled while your laptop is offline.",
+                    text = offlineHint,
                     style = MaterialTheme.typography.bodySmall,
                     color = LeashMuted,
                 )
@@ -239,9 +265,10 @@ fun HomeScreen(
             ) {
                 PowerButtonTile(
                     action = PowerAction.Lock,
-                    subtitle = "Instant",
+                    subtitle = "Fingerprint",
                     icon = Icons.Outlined.Lock,
                     enabled = isOnline,
+                    disabledReason = offlineHint,
                     feedback = uiState.powerFeedback[PowerAction.Lock],
                     onClick = { onPowerActionClick(PowerAction.Lock) },
                     onRetry = { onRetryPowerAction(PowerAction.Lock) },
@@ -252,6 +279,7 @@ fun HomeScreen(
                     subtitle = "Fingerprint",
                     icon = Icons.Outlined.Bedtime,
                     enabled = isOnline,
+                    disabledReason = offlineHint,
                     feedback = uiState.powerFeedback[PowerAction.Sleep],
                     onClick = { onPowerActionClick(PowerAction.Sleep) },
                     onRetry = { onRetryPowerAction(PowerAction.Sleep) },
@@ -267,6 +295,7 @@ fun HomeScreen(
                     subtitle = "Hold to confirm",
                     icon = Icons.Outlined.RestartAlt,
                     enabled = isOnline,
+                    disabledReason = offlineHint,
                     feedback = uiState.powerFeedback[PowerAction.Restart],
                     onClick = { onPowerActionClick(PowerAction.Restart) },
                     onRetry = { onRetryPowerAction(PowerAction.Restart) },
@@ -277,6 +306,7 @@ fun HomeScreen(
                     subtitle = "Hold to confirm",
                     icon = Icons.Outlined.PowerSettingsNew,
                     enabled = isOnline,
+                    disabledReason = offlineHint,
                     feedback = uiState.powerFeedback[PowerAction.Shutdown],
                     onClick = { onPowerActionClick(PowerAction.Shutdown) },
                     onRetry = { onRetryPowerAction(PowerAction.Shutdown) },
@@ -289,7 +319,10 @@ fun HomeScreen(
                 enabled = isOnline,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 50.dp),
+                    .heightIn(min = 50.dp)
+                    .semantics {
+                        if (!isOnline) stateDescription = offlineHint
+                    },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = LeashInk,
@@ -319,8 +352,8 @@ private fun MetricTile(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
             .background(LeashCardOat)
-            .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .border(1.dp, LeashControlBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -333,6 +366,9 @@ private fun MetricTile(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = LeashMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Icon(icon, contentDescription = null, tint = LeashInk, modifier = Modifier.size(18.dp))
         }
@@ -340,13 +376,15 @@ private fun MetricTile(
             text = value,
             style = MaterialTheme.typography.titleLarge.tabular().copy(fontWeight = FontWeight.Bold),
             color = LeashInk,
-            maxLines = 1,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = sublabel,
             style = MaterialTheme.typography.bodySmall,
             color = LeashMuted,
-            maxLines = 1,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -357,6 +395,7 @@ private fun PowerButtonTile(
     subtitle: String,
     icon: ImageVector,
     enabled: Boolean,
+    disabledReason: String,
     feedback: PowerActionFeedback?,
     onClick: () -> Unit,
     onRetry: () -> Unit,
@@ -377,12 +416,23 @@ private fun PowerButtonTile(
                 when {
                     isFailed -> StatusRed
                     isDone -> StatusGreen
-                    else -> LeashHairline
+                    else -> LeashControlBorder
                 },
                 RoundedCornerShape(16.dp),
             )
             .alpha(if (enabled) 1f else 0.55f)
-            .clickable(enabled = clickable, onClick = if (isFailed) onRetry else onClick)
+            .clickable(
+                enabled = clickable,
+                role = Role.Button,
+                onClick = if (isFailed) onRetry else onClick,
+            )
+            .semantics(mergeDescendants = true) {
+                if (!enabled) {
+                    stateDescription = disabledReason
+                } else if (isDone || isFailed || isSending) {
+                    liveRegion = LiveRegionMode.Polite
+                }
+            }
             .heightIn(min = 96.dp)
             .padding(14.dp),
         verticalArrangement = Arrangement.SpaceBetween,
@@ -401,14 +451,14 @@ private fun PowerButtonTile(
             ) {
                 when {
                     isSending -> CircularProgressIndicator(color = LeashInk, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                    isDone -> Icon(Icons.Outlined.CheckCircle, contentDescription = "Done", tint = StatusGreen, modifier = Modifier.size(20.dp))
-                    isFailed -> Icon(Icons.Outlined.ErrorOutline, contentDescription = "Failed", tint = StatusRed, modifier = Modifier.size(20.dp))
+                    isDone -> Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = StatusGreen, modifier = Modifier.size(20.dp))
+                    isFailed -> Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = StatusRed, modifier = Modifier.size(20.dp))
                     else -> Icon(icon, contentDescription = null, tint = if (action.isDestructive) StatusRed else LeashInk, modifier = Modifier.size(20.dp))
                 }
             }
             if (isFailed) {
                 Text(
-                    text = "Retry",
+                    text = stringResource(R.string.retry),
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = StatusRed,
                 )
@@ -419,11 +469,13 @@ private fun PowerButtonTile(
             text = action.title,
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
             color = LeashInk,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = when {
                 isSending -> "Sending…"
-                isDone -> "Done"
+                isDone -> stringResource(R.string.done)
                 isFailed -> feedback?.error ?: "Failed — tap to retry"
                 else -> subtitle
             },
@@ -434,6 +486,7 @@ private fun PowerButtonTile(
                 else -> LeashMuted
             },
             maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -454,8 +507,9 @@ fun TimedCountdownBanner(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(LeashStrongSurface)
-            .border(1.dp, LeashStrongHairline, RoundedCornerShape(16.dp))
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .border(1.dp, LeashControlBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -476,11 +530,11 @@ fun TimedCountdownBanner(
             onClick = onCancel,
             enabled = enabled,
             colors = ButtonDefaults.textButtonColors(contentColor = StatusRed),
-            modifier = Modifier.heightIn(min = 44.dp),
+            modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
         ) {
             Icon(Icons.Outlined.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(4.dp))
-            Text("Cancel")
+            Text(stringResource(R.string.cancel))
         }
     }
 }

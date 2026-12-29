@@ -18,7 +18,8 @@ fn main() {
         .display()
         .to_string()
         .trim_start_matches(r"\\?\")
-        .replace('\\', "\\\\");
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     println!("cargo:rerun-if-changed={}", icon_path.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -73,16 +74,6 @@ fn compile_rc(rc_file: &PathBuf, res_file: &PathBuf) {
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("where.exe").arg("rc.exe").output() {
-        if out.status.success() {
-            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                let p = PathBuf::from(line.trim());
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-    }
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = fs::read_dir(kits) {
         let mut versions: Vec<PathBuf> = entries
@@ -91,7 +82,24 @@ fn find_rc_exe() -> Option<PathBuf> {
             .filter(|p| p.exists())
             .collect();
         versions.sort();
-        return versions.pop();
+        if let Some(found) = versions.pop() {
+            return Some(found);
+        }
+    }
+    let where_exe = env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("where.exe"))
+        .filter(|p| p.is_absolute() && p.exists());
+    if let Some(where_path) = where_exe {
+        if let Ok(out) = Command::new(where_path).arg("rc.exe").output() {
+            if out.status.success() {
+                if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let p = PathBuf::from(line.trim());
+                    if p.is_absolute() && p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
     }
     None
 }

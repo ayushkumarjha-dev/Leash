@@ -77,8 +77,7 @@ private fun PreviewSettings() {
         SettingsScreen(
             uiState = MainUiState(),
             onToggleNotifications = {},
-            onToggleWrongPasswordAlerts = {},
-            onChangeRetention = {},
+            onUnpairConfirmed = {},
         )
     }
 }

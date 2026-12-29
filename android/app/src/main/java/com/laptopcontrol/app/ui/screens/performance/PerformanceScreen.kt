@@ -1,9 +1,12 @@
 package com.laptopcontrol.app.ui.screens.performance
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,8 +36,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.ui.components.LeashEditorialHeading
 import com.laptopcontrol.app.ui.components.MetricLineChartCard
 import com.laptopcontrol.app.ui.components.OnlineStatusChip
@@ -42,13 +50,14 @@ import com.laptopcontrol.app.ui.model.MainUiState
 import com.laptopcontrol.app.ui.model.ScreenDataMode
 import com.laptopcontrol.app.ui.theme.LeashCanvas
 import com.laptopcontrol.app.ui.theme.LeashCardOat
-import com.laptopcontrol.app.ui.theme.LeashHairline
+import com.laptopcontrol.app.ui.theme.LeashControlBorder
 import com.laptopcontrol.app.ui.theme.LeashInk
 import com.laptopcontrol.app.ui.theme.LeashMuted
-import com.laptopcontrol.app.ui.theme.LeashStrongHairline
 import com.laptopcontrol.app.ui.theme.LeashStrongSurface
+import com.laptopcontrol.app.ui.theme.Spacing
 import com.laptopcontrol.app.ui.theme.tabular
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PerformanceScreen(
     uiState: MainUiState,
@@ -68,12 +77,12 @@ fun PerformanceScreen(
             .padding(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column {
                 LeashEditorialHeading(
                     leadBold = "Performance.",
                     statementSerif = if (isOnline) "Live metrics." else "Offline.",
@@ -93,11 +102,11 @@ fun PerformanceScreen(
         if (!isOnline) {
             OutlinedButton(
                 onClick = onRetry,
-                modifier = Modifier.heightIn(min = 44.dp),
+                modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
                 shape = RoundedCornerShape(10.dp),
-                border = androidx.compose.foundation.BorderStroke(1.dp, LeashStrongHairline),
+                border = BorderStroke(1.dp, LeashControlBorder),
             ) {
-                Text("Retry connection", color = LeashInk)
+                Text(stringResource(R.string.retry_connection), color = LeashInk)
             }
         }
 
@@ -111,7 +120,7 @@ fun PerformanceScreen(
                     .weight(1f)
                     .clip(RoundedCornerShape(16.dp))
                     .background(LeashCardOat)
-                    .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
+                    .border(1.dp, LeashControlBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -136,9 +145,13 @@ fun PerformanceScreen(
                 if (batOk) {
                     LinearProgressIndicator(
                         progress = { laptop.batteryPercent / 100f },
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .border(0.5.dp, LeashControlBorder, RoundedCornerShape(3.dp)),
                         color = LeashInk,
-                        trackColor = LeashStrongSurface,
+                        trackColor = LeashControlBorder.copy(alpha = 0.25f),
                         strokeCap = StrokeCap.Round,
                         gapSize = 0.dp,
                         drawStopIndicator = {},
@@ -157,7 +170,7 @@ fun PerformanceScreen(
                     .weight(1f)
                     .clip(RoundedCornerShape(16.dp))
                     .background(LeashCardOat)
-                    .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
+                    .border(1.dp, LeashControlBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -186,28 +199,39 @@ fun PerformanceScreen(
             }
         }
 
-        // Range pills
-        Row(
+        // Range pills wrapped cleanly via FlowRow (`A11Y-AND-11`)
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "History",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = LeashInk,
+                modifier = Modifier.semantics { heading() },
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 HistoryRange.entries.forEach { range ->
                     FilterChip(
                         selected = uiState.selectedRange == range,
                         onClick = { onSelectRange(range) },
                         label = { Text(range.label, style = MaterialTheme.typography.labelMedium.tabular()) },
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = uiState.selectedRange == range,
+                            borderColor = LeashControlBorder,
+                            selectedBorderColor = LeashInk,
+                        ),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = LeashStrongSurface,
                             selectedLabelColor = LeashInk,
                             labelColor = LeashMuted,
                         ),
+                        modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
                     )
                 }
             }
@@ -219,7 +243,7 @@ fun PerformanceScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(LeashCardOat)
-                    .border(1.dp, LeashHairline, RoundedCornerShape(16.dp))
+                    .border(1.dp, LeashControlBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                     .padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -243,6 +267,7 @@ fun PerformanceScreen(
                 minBound = 0f,
                 maxBound = 100f,
                 accentColor = LeashInk,
+                unitSuffix = "%",
             )
             MetricLineChartCard(
                 title = "RAM usage",
@@ -252,6 +277,7 @@ fun PerformanceScreen(
                 minBound = 0f,
                 maxBound = 100f,
                 accentColor = LeashInk,
+                unitSuffix = "%",
             )
             if (uiState.sensorTemperatureAvailable && laptop.temperatureCelsius != null && series.temperature.size >= 2) {
                 MetricLineChartCard(
@@ -262,6 +288,7 @@ fun PerformanceScreen(
                     minBound = 30f,
                     maxBound = 100f,
                     accentColor = LeashInk,
+                    unitSuffix = "°C",
                 )
             }
         }

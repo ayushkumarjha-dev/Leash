@@ -15,9 +15,30 @@
   --leash-muted: #5e5d59;
   --leash-hairline: #dedcd1;
   --leash-strong-hairline: #c2c0b6;
+  --leash-control-border: #7a7970;
   --leash-green: #1f6e43;
   --leash-amber: #8a5a00;
   --leash-red: #b3261e;
+  --leash-danger-bg: #f5e8e6;
+  --leash-frame-dark: #1e1e1c;
+  --leash-frame-border: #73726c;
+  --leash-preview-amber: #ffc15c;
+}
+
+html {
+  scroll-padding-top: 4.75rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
 }
 
 body {
@@ -27,10 +48,42 @@ body {
   margin: 0;
 }
 
+code,
+.leash-wrap-anywhere {
+  overflow-wrap: anywhere;
+}
+
+.leash-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
+@media (max-width: 639px), (max-height: 500px) {
+  html {
+    scroll-padding-top: 1rem;
+  }
+
+  .leash-header {
+    position: static;
+  }
+}
+
 .leash-card {
   background-color: var(--leash-card);
   border: 1px solid var(--leash-hairline);
   border-radius: 16px;
+}
+
+.leash-interactive-card {
+  background-color: var(--leash-card);
+  border: 1px solid var(--leash-control-border);
+  border-radius: 16px;
+}
+
+.leash-interactive-card:hover {
+  background-color: var(--leash-strong);
+  border-color: var(--leash-charcoal);
 }
 
 .leash-btn-primary {
@@ -38,56 +91,68 @@ body {
   border-radius: 10px;
   background-color: var(--leash-ink);
   color: var(--leash-canvas);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 500;
   padding: 0 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  transition: background-color 180ms ease, transform 180ms ease;
+  transition: background-color 180ms ease;
 }
 
 .leash-btn-primary:hover {
   background-color: var(--leash-charcoal);
 }
 
-.leash-btn-primary:active {
-  transform: scale(0.98);
-}
-
 .leash-btn-secondary {
   min-height: 40px;
   border-radius: 10px;
   background-color: var(--leash-card);
-  border: 1px solid var(--leash-hairline);
+  border: 1px solid var(--leash-control-border);
   color: var(--leash-ink);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 500;
   padding: 0 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  transition: background-color 180ms ease, border-color 180ms ease, transform 180ms ease;
+  transition: background-color 180ms ease, border-color 180ms ease;
 }
 
 .leash-btn-secondary:hover {
   background-color: var(--leash-strong);
-  border-color: var(--leash-strong-hairline);
+  border-color: var(--leash-charcoal);
 }
 
-.leash-btn-secondary:active {
-  transform: scale(0.98);
+@media (prefers-reduced-motion: no-preference) {
+  .leash-btn-primary,
+  .leash-btn-secondary {
+    transition: background-color 180ms ease, border-color 180ms ease, transform 180ms ease;
+  }
+
+  .leash-btn-primary:active,
+  .leash-btn-secondary:active {
+    transform: scale(0.98);
+  }
 }
 
 .leash-btn-primary:focus-visible,
 .leash-btn-secondary:focus-visible,
 button:focus-visible,
 a:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+[role="tabpanel"]:focus-visible,
+pre[tabindex="0"]:focus-visible {
   outline: 2px solid var(--leash-ink);
   outline-offset: 2px;
+}
+
+footer a:focus-visible,
+footer button:focus-visible,
+.dark-surface :focus-visible {
+  outline-color: var(--leash-canvas);
 }
 
 .leash-mono-upper {
@@ -162,33 +227,15 @@ summary:focus-visible {
   translate: 0 0;
 }
 
-/* Gentle signal pulse along relay diagram */
-@keyframes leash-packet-travel {
-  0% {
-    offset-distance: 0%;
-    opacity: 0;
-  }
-  15% {
-    opacity: 1;
-  }
-  85% {
-    opacity: 1;
-  }
-  100% {
-    offset-distance: 100%;
-    opacity: 0;
-  }
-}
-
 @keyframes leash-pulse-dot {
   0%,
   100% {
-    opacity: 0.45;
-    transform: scale(0.92);
+    opacity: 0.78;
+    transform: scale(0.94);
   }
   50% {
     opacity: 1;
-    transform: scale(1.08);
+    transform: scale(1.06);
   }
 }
 
@@ -198,6 +245,9 @@ summary:focus-visible {
   }
   .signal-dot.paused {
     animation-play-state: paused;
+  }
+  .qr-countdown-arc {
+    transition: stroke-dashoffset 900ms linear;
   }
 }
 

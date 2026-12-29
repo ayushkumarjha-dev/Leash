@@ -23,13 +23,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.ui.components.LeashBackground
 import com.laptopcontrol.app.ui.theme.LeashCanvas
 import com.laptopcontrol.app.ui.theme.LeashInk
 import com.laptopcontrol.app.ui.theme.LeashMuted
+import com.laptopcontrol.app.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 
 @Composable
@@ -38,16 +44,17 @@ fun SplashScreen(
     onContinueToWelcome: () -> Unit,
     onContinueToUnlock: () -> Unit,
 ) {
-    var visible by remember { mutableStateOf(false) }
+    val reducedMotion = rememberReducedMotion()
+    var visible by remember { mutableStateOf(reducedMotion) }
     val alpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(durationMillis = 240),
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 240),
         label = "splash_fade",
     )
 
     LaunchedEffect(isPaired) {
         visible = true
-        delay(550)
+        delay(if (reducedMotion) 180 else 550)
         if (isPaired) onContinueToUnlock() else onContinueToWelcome()
     }
 
@@ -63,7 +70,8 @@ fun SplashScreen(
                 modifier = Modifier
                     .size(72.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(LeashInk),
+                    .background(LeashInk)
+                    .clearAndSetSemantics {},
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -77,10 +85,11 @@ fun SplashScreen(
                 text = "Leash.",
                 style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                 color = LeashInk,
+                modifier = Modifier.semantics { heading() },
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Your laptop, in your hand.",
+                text = stringResource(R.string.tagline),
                 style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Serif),
                 color = LeashMuted,
             )

@@ -1,3 +1,4 @@
+import org.gradle.api.GradleException
 import java.util.Properties
 
 plugins {
@@ -11,6 +12,35 @@ val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) {
         keystorePropsFile.inputStream().use { load(it) }
     }
+}
+
+fun requireKeystoreProp(name: String): String {
+    val value = keystoreProps.getProperty(name)?.trim()
+    if (value.isNullOrEmpty()) {
+        throw GradleException("Missing or blank '$name' in keystore.properties required for release signing.")
+    }
+    return value
+}
+
+val hasValidReleaseSigning = keystorePropsFile.exists() && run {
+    val requiredKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    val allPresent = requiredKeys.all { !keystoreProps.getProperty(it).isNullOrBlank() }
+    if (!allPresent) {
+        false
+    } else {
+        rootProject.file(keystoreProps.getProperty("storeFile").trim()).exists()
+    }
+}
+
+val isReleaseBuildRequested = gradle.startParameter.taskNames.any { task ->
+    val lower = task.lowercase()
+    lower.contains("release") && !lower.contains("test") && !lower.contains("lint")
+}
+
+if (isReleaseBuildRequested && !hasValidReleaseSigning) {
+    throw GradleException(
+        "Release build requires keystore.properties with valid non-blank storeFile, storePassword, keyAlias, and keyPassword (and an existing keystore file). Debug signing fallback is disabled.",
+    )
 }
 
 android {
@@ -29,22 +59,21 @@ android {
 
     signingConfigs {
         create("release") {
-            if (keystorePropsFile.exists()) {
-                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+            if (hasValidReleaseSigning) {
+                storeFile = rootProject.file(requireKeystoreProp("storeFile"))
+                storePassword = requireKeystoreProp("storePassword")
+                keyAlias = requireKeystoreProp("keyAlias")
+                keyPassword = requireKeystoreProp("keyPassword")
             }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = if (keystorePropsFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            if (hasValidReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -64,6 +93,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

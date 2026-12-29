@@ -75,9 +75,9 @@ impl TelemetryHub {
                 sys.refresh_memory();
                 components.refresh();
                 let sample = read_sample(&mut sys, &mut components);
-                if let Ok(mut guard) = latest.lock() {
-                    *guard = sample.clone();
-                }
+                let mut guard = latest.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = sample.clone();
+                drop(guard);
                 let _ = tx.send(sample);
             }
         });
@@ -86,7 +86,7 @@ impl TelemetryHub {
     }
 
     pub fn latest(&self) -> TelemetrySample {
-        self.latest.lock().expect("telemetry lock poisoned").clone()
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TelemetrySample> {

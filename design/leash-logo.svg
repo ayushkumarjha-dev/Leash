@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 48" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 48" fill="none" role="img" aria-labelledby="leash-logo-title">
+  <title id="leash-logo-title">Leash</title>
   <rect x="2" y="4" width="40" height="40" rx="10" fill="#141413" />
   <path d="M15 15V30.5C15 32.1569 16.3431 33.5 18 33.5H29.5" stroke="#FAF9F5" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" />
   <circle cx="29.5" cy="17.5" r="3" stroke="#FAF9F5" stroke-width="2.4" />

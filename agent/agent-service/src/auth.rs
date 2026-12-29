@@ -24,9 +24,9 @@ pub enum AuthError {
     InvalidTimestamp,
     #[error("timestamp outside allowed clock skew window")]
     ExpiredTimestamp,
-    #[error("device is not paired")]
+    #[error("authentication failed")]
     UnknownDevice,
-    #[error("device access has been revoked")]
+    #[error("authentication failed")]
     RevokedDevice,
     #[error("invalid public key encoding")]
     InvalidPublicKey,
@@ -46,11 +46,12 @@ impl AuthError {
             AuthError::MissingHeader(_) => "AUTH_MISSING_HEADER",
             AuthError::InvalidTimestamp => "AUTH_INVALID_TIMESTAMP",
             AuthError::ExpiredTimestamp => "AUTH_EXPIRED_TIMESTAMP",
-            AuthError::UnknownDevice => "AUTH_UNKNOWN_DEVICE",
-            AuthError::RevokedDevice => "AUTH_REVOKED_DEVICE",
+            // Unified code avoids device-existence / revocation state oracle (SEC-41).
+            AuthError::UnknownDevice | AuthError::RevokedDevice | AuthError::BadSignature => {
+                "AUTH_BAD_SIGNATURE"
+            }
             AuthError::InvalidPublicKey => "AUTH_INVALID_KEY",
             AuthError::InvalidSignatureEncoding => "AUTH_INVALID_SIG",
-            AuthError::BadSignature => "AUTH_BAD_SIGNATURE",
             AuthError::ReplayedNonce => "AUTH_REPLAY",
             AuthError::Internal => "INTERNAL_ERROR",
         }
@@ -76,6 +77,20 @@ pub fn canonical_payload(
     .into_bytes()
 }
 
+/// Validates required authentication headers are present before buffering request bodies (`SEC-22`).
+pub fn check_required_headers(headers: &axum::http::HeaderMap) -> Result<(), AuthError> {
+    let _ = get_header(headers, "x-device-id")?;
+    let _ = get_header(headers, "x-timestamp")?;
+    let _ = get_header(headers, "x-nonce")?;
+    let _ = get_header(headers, "x-signature")?;
+    Ok(())
+}
+
+/// Overflow-safe timestamp skew check (`SEC-41`: avoids `(now - ts).abs()` panic on `i64::MIN`).
+pub fn is_timestamp_fresh(now: i64, ts: i64) -> bool {
+    now.abs_diff(ts) <= MAX_CLOCK_SKEW_SECS as u64
+}
+
 pub fn verify_request(
     store: &Store,
     method: &str,
@@ -88,11 +103,15 @@ pub fn verify_request(
     let nonce = get_header(headers, "x-nonce")?;
     let sig_b64 = get_header(headers, "x-signature")?;
 
+    if device_id.len() > 128 || nonce.len() > 128 || sig_b64.len() > 256 {
+        return Err(AuthError::InvalidSignatureEncoding);
+    }
+
     let ts: i64 = timestamp_str
         .parse()
         .map_err(|_| AuthError::InvalidTimestamp)?;
     let now = Utc::now().timestamp();
-    if (now - ts).abs() > MAX_CLOCK_SKEW_SECS {
+    if !is_timestamp_fresh(now, ts) {
         return Err(AuthError::ExpiredTimestamp);
     }
 

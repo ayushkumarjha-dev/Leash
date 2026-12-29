@@ -1,0 +1,24 @@
+Leash Desktop Bundled Font Attribution Notices
+==============================================
+
+The Leash Windows desktop helper and installer bundle the following open-source
+typefaces under the SIL Open Font License, Version 1.1 (OFL-1.1).
+Full license text: https://openfontlicense.org/open-font-license-official-text/
+
+1. Inter (Regular, Bold)
+   - Copyright: The Inter Project Authors (Rasmus Andersson)
+   - Source: https://rsms.me/inter/
+   - License: SIL Open Font License 1.1
+   - Files: android/app/src/main/res/font/inter_regular.ttf, inter_bold.ttf
+
+2. JetBrains Mono
+   - Copyright: The JetBrains Mono Project Authors (JetBrains s.r.o.)
+   - Source: https://www.jetbrains.com/lp/mono/
+   - License: SIL Open Font License 1.1
+   - File: agent/fonts/JetBrainsMono.ttf
+
+3. Source Serif 4
+   - Copyright: Adobe (Source Serif Project Authors)
+   - Source: https://github.com/adobe-fonts/source-serif
+   - License: SIL Open Font License 1.1
+   - File: agent/fonts/SourceSerif4.ttf

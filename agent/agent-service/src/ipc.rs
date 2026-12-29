@@ -1,13 +1,27 @@
 //! Authenticated loopback-only IPC server (`127.0.0.1:8444`) connecting
 //! `agent-service` to the signed-in `agent-helper` tray window.
+//!
+//! Hardening (`SEC-02`, `SEC-04`, `SEC-05`, `SEC-08`, `SEC-09`, `SEC-10`, `SEC-18`,
+//! `SEC-22`, `SEC-24`, `SEC-25`, `SEC-42`, `SEC-43`, `SEC-45`, `SEC-50`):
+//! - Enforces `Host` allowlist (`127.0.0.1:<port>` / `localhost:<port>`) and rejects any `Origin`.
+//! - Uses `subtle::ConstantTimeEq` for `X-Helper-Token` and `X-Unlock-Token`.
+//! - Attaches `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on all responses.
+//! - Route-scoped body limits (16 KiB JSON default, 8 MiB upload only), concurrency cap, timeout.
+//! - Server-side PIN unlock session token (`X-Unlock-Token`, 15 min sliding TTL, cleared on lock/pause/unpair/stop).
+//! - Fail-closed (`500`) on DB errors in `has_active_device()` / `has_pin_checked()`.
+//! - `POST /internal/unpair` revokes phone, rotates `telemetry_key`, drops WS, clears unlock tokens.
+//! - `POST /internal/lock/ack` records workstation lock acknowledgement and clears unlock tokens.
+//! - Strict `request_id`, source match, `camera_enabled && !paused`, JPEG magic (`FF D8 FF`), and length caps on upload.
+//! - Percent-encodes ALL QR query values (`laptopcontrol://pair?...&room=...&ek=...`).
 
-use crate::api::AppState;
+use crate::api::{attach_security_headers, AppState};
 use crate::camera_queue::{CaptureOutcome, PendingCapture};
-use crate::photos::PhotoSource;
+use crate::photos::{is_valid_jpeg, PhotoSource};
 use crate::power::ScheduledPower;
-use crate::relay::{probe_relay, RelayConfig, RelayManager};
-use crate::store::{ActivityEntry, PairedDevice};
+use crate::relay::{generate_room_id, is_valid_room_id, probe_relay, RelayConfig, RelayManager};
+use crate::store::{is_valid_six_digit_pin, sanitize_log_text, ActivityEntry, PairedDevice};
 use crate::telemetry::TelemetrySample;
+use crate::win_security;
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,20 +30,118 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path as FsPath;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_IPC_PORT: u16 = 8444;
+pub const IPC_JSON_BODY_LIMIT: usize = 16 * 1024;
+pub const IPC_UPLOAD_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_UNLOCK_SESSIONS: usize = 16;
+const MAX_CONCURRENT_IPC: usize = 32;
+const IPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+const QUERY_VAL_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+#[derive(Clone, Default)]
+pub struct UnlockSessions {
+    inner: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl UnlockSessions {
+    pub fn issue(&self) -> String {
+        let mut raw = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let token = hex::encode(raw);
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, ts| now.duration_since(*ts) < UNLOCK_TTL);
+        if guard.len() >= MAX_UNLOCK_SESSIONS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(token.clone(), now);
+        token
+    }
+
+    /// Constant-time check over all non-expired sessions; refreshes sliding TTL on match.
+    pub fn validate_and_refresh(&self, supplied: &str) -> bool {
+        let trimmed = supplied.trim();
+        if trimmed.len() != 64 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, ts| now.duration_since(*ts) < UNLOCK_TTL);
+        let mut matched_key: Option<String> = None;
+        let supplied_bytes = trimmed.as_bytes();
+        for key in guard.keys() {
+            if bool::from(supplied_bytes.ct_eq(key.as_bytes())) {
+                matched_key = Some(key.clone());
+            }
+        }
+        if let Some(k) = matched_key {
+            guard.insert(k, now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 #[derive(Clone)]
 pub struct IpcState {
     pub app: AppState,
-    pub helper_token: String,
+    pub helper_token: Zeroizing<String>,
     pub https_port: u16,
+    pub ipc_port: u16,
     pub relay: Option<RelayManager>,
+    pub unlock_sessions: UnlockSessions,
+    pub concurrency: Arc<Semaphore>,
+}
+
+impl IpcState {
+    pub fn new(
+        app: AppState,
+        helper_token: String,
+        https_port: u16,
+        ipc_port: u16,
+        relay: Option<RelayManager>,
+    ) -> Self {
+        Self {
+            app,
+            helper_token: Zeroizing::new(helper_token),
+            https_port,
+            ipc_port,
+            relay,
+            unlock_sessions: UnlockSessions::default(),
+            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_IPC)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +184,7 @@ pub struct HelperStateResponse {
     pub local_address: String,
     pub tailscale_address: Option<String>,
     pub relay_url: Option<String>,
+    pub room_id: Option<String>,
     pub relay_status: String,
     pub relay_error: Option<String>,
     pub connection_type: String,
@@ -82,6 +195,8 @@ pub struct HelperStateResponse {
     pub pin_locked_until: i64,
     pub paused: bool,
     pub camera_enabled: bool,
+    pub mdns_enabled: bool,
+    pub unlocked: bool,
     pub qr_payload: String,
     pub qr_expires_at: i64,
     pub paired_devices: Vec<HelperDeviceView>,
@@ -112,6 +227,7 @@ pub struct RefreshPairingResponse {
 pub struct UpdateSettingsRequest {
     pub paused: Option<bool>,
     pub camera_enabled: Option<bool>,
+    pub mdns_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,101 +245,245 @@ pub struct CameraFailedRequest {
     pub reason: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct LockAckRequest {
+    #[serde(default = "default_true")]
+    pub locked: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize)]
 pub struct PendingCaptureResponse {
     pub job: Option<PendingCapture>,
     pub lock_screen: bool,
 }
 
-/// Generates a fresh per-run 256-bit helper token and writes it to `<data_dir>/helper.token`.
-pub fn create_helper_token(data_dir: &FsPath) -> Result<String> {
+/// Generates a fresh per-run 256-bit helper token and writes it to `<data_dir>/helper.token`
+/// with a protected DACL granting `SY:F`, `BA:F`, and `IU:R` (`SEC-04`).
+pub fn create_helper_token(data_dir: &FsPath, enforce_dacl: bool) -> Result<Zeroizing<String>> {
     fs::create_dir_all(data_dir)
         .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
-    let token = hex::encode(raw);
+    let token = Zeroizing::new(hex::encode(raw));
     let token_path = data_dir.join("helper.token");
-    fs::write(&token_path, &token)
+    win_security::write_atomic(&token_path, token.as_bytes())
         .with_context(|| format!("failed to write {}", token_path.display()))?;
+    if let Err(err) = win_security::harden_helper_token_dacl(&token_path) {
+        if enforce_dacl {
+            return Err(err).context("failed to apply protected DACL to helper.token");
+        }
+        tracing::warn!("Could not tighten helper.token DACL (non-service mode): {err}");
+    }
     Ok(token)
 }
 
+/// Formats the canonical QR payload with ALL query values percent-encoded (`SEC-02`, `SEC-43`).
+#[allow(clippy::too_many_arguments)]
 pub fn format_qr_payload(
-    laptop_name: &str,
-    token: &str,
+    host_ip: &str,
+    port: u16,
     cert_fingerprint: &str,
+    token: &str,
+    laptop_name: &str,
     relay_url: Option<&str>,
+    room_id: Option<&str>,
+    e2ee_pub_b64url: &str,
 ) -> String {
-    match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => format!("lc://pair?host={laptop_name}&token={token}&fp={cert_fingerprint}&relay={r}"),
-        None => format!("lc://pair?host={laptop_name}&token={token}&fp={cert_fingerprint}"),
+    let mut out = format!(
+        "laptopcontrol://pair?host={}&port={}&fp={}&token={}&name={}",
+        utf8_percent_encode(host_ip.trim(), QUERY_VAL_SET),
+        port,
+        utf8_percent_encode(cert_fingerprint.trim(), QUERY_VAL_SET),
+        utf8_percent_encode(token.trim(), QUERY_VAL_SET),
+        utf8_percent_encode(laptop_name.trim(), QUERY_VAL_SET),
+    );
+    if let Some(r) = relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("&relay=");
+        out.push_str(&utf8_percent_encode(r, QUERY_VAL_SET).to_string());
     }
+    if let Some(room) = room_id.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("&room=");
+        out.push_str(&utf8_percent_encode(room, QUERY_VAL_SET).to_string());
+    }
+    if !e2ee_pub_b64url.trim().is_empty() {
+        out.push_str("&ek=");
+        out.push_str(&utf8_percent_encode(e2ee_pub_b64url.trim(), QUERY_VAL_SET).to_string());
+    }
+    out
 }
 
 pub fn build_ipc_router(state: IpcState) -> Router {
-    Router::new()
+    let json_routes = Router::new()
         .route("/internal/state", get(get_helper_state))
         .route("/internal/setup/terms", post(accept_terms))
         .route("/internal/setup/relay-and-pin", post(setup_relay_and_pin))
         .route("/internal/pin/verify", post(verify_pin))
         .route("/internal/pairing/refresh", post(refresh_pairing))
+        .route("/internal/unpair", post(unpair_device))
         .route("/internal/devices/:id/revoke", post(revoke_device))
         .route("/internal/settings", post(update_settings))
         .route("/internal/relay", post(update_relay))
         .route("/internal/camera/pending", get(get_pending_capture))
-        .route("/internal/camera/upload", post(upload_captured_photo))
         .route("/internal/camera/failed", post(report_camera_failure))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .route("/internal/lock/ack", post(lock_ack))
+        .layer(DefaultBodyLimit::max(IPC_JSON_BODY_LIMIT));
+
+    let upload_route = Router::new()
+        .route("/internal/camera/upload", post(upload_captured_photo))
+        .layer(DefaultBodyLimit::max(IPC_UPLOAD_BODY_LIMIT));
+
+    Router::new()
+        .merge(json_routes)
+        .merge(upload_route)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            require_helper_token,
+            ipc_security_middleware,
         ))
         .with_state(state)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+fn is_allowed_host(host: &str, ipc_port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{ipc_port}");
+    let expected_localhost = format!("localhost:{ipc_port}");
+    host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_localhost)
 }
 
-async fn require_helper_token(
+fn ipc_err(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    let mut resp = (
+        status,
+        Json(serde_json::json!({
+            "code": code,
+            "message": message.into()
+        })),
+    )
+        .into_response();
+    attach_security_headers(resp.headers_mut());
+    resp
+}
+
+async fn ipc_security_middleware(
     State(state): State<IpcState>,
     req: Request,
     next: Next,
 ) -> Response {
+    let _permit = match state.concurrency.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return ipc_err(StatusCode::SERVICE_UNAVAILABLE, "SERVER_BUSY", "IPC server busy"),
+    };
+
     let headers: &HeaderMap = req.headers();
+
+    // 1. Strict loopback Host allowlist (blocks DNS rebinding, `SEC-43`).
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !is_allowed_host(host, state.ipc_port) {
+        return ipc_err(
+            StatusCode::FORBIDDEN,
+            "INVALID_HOST",
+            "Host header must match loopback IPC address",
+        );
+    }
+
+    // 2. Reject any Origin header (blocks cross-origin browser requests, `SEC-43`).
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return ipc_err(
+            StatusCode::FORBIDDEN,
+            "ORIGIN_FORBIDDEN",
+            "Origin header is not allowed on loopback IPC",
+        );
+    }
+
+    // 3. Constant-time X-Helper-Token check via `subtle::ConstantTimeEq`.
     let supplied = headers
         .get("x-helper-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    if !constant_time_eq(supplied.as_bytes(), state.helper_token.as_bytes()) {
-        return (
+    let expected = state.helper_token.as_bytes();
+    if supplied.len() != expected.len() || !bool::from(supplied.as_bytes().ct_eq(expected)) {
+        return ipc_err(
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "code": "HELPER_AUTH_REQUIRED",
-                "message": "invalid or missing X-Helper-Token header"
-            })),
-        )
-            .into_response();
+            "HELPER_AUTH_REQUIRED",
+            "invalid or missing X-Helper-Token header",
+        );
     }
-    next.run(req).await
+
+    let mut resp = match tokio::time::timeout(IPC_TIMEOUT, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => ipc_err(StatusCode::REQUEST_TIMEOUT, "TIMEOUT", "IPC request timed out"),
+    };
+    attach_security_headers(resp.headers_mut());
+    resp
 }
 
-async fn accept_terms(State(state): State<IpcState>) -> Response {
+fn has_valid_unlock(state: &IpcState, headers: &HeaderMap) -> bool {
+    let tok = headers
+        .get("x-unlock-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    state.unlock_sessions.validate_and_refresh(tok)
+}
+
+/// Checks `has_pin_checked()` fail-closed (`500`) and enforces `X-Unlock-Token` when a PIN exists.
+fn require_unlock_if_pin_set(state: &IpcState, headers: &HeaderMap) -> Result<(), Response> {
+    let has_pin = state
+        .app
+        .store
+        .has_pin_checked()
+        .map_err(|_| ipc_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", "failed to check PIN state"))?;
+    if !has_pin {
+        return Ok(());
+    }
+    if has_valid_unlock(state, headers) {
+        Ok(())
+    } else {
+        Err(ipc_err(
+            StatusCode::UNAUTHORIZED,
+            "UNLOCK_REQUIRED",
+            "valid X-Unlock-Token is required for this action",
+        ))
+    }
+}
+
+fn check_not_paired_fail_closed(state: &IpcState, msg: &str) -> Result<(), Response> {
+    let has_device = state
+        .app
+        .store
+        .has_active_device()
+        .map_err(|_| ipc_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", "failed to verify pairing state"))?;
+    if has_device {
+        Err(ipc_err(StatusCode::CONFLICT, "ALREADY_PAIRED", msg))
+    } else {
+        Ok(())
+    }
+}
+
+async fn accept_terms(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_not_paired_fail_closed(
+        &state,
+        "Terms are locked because a phone is already paired.",
+    ) {
+        return r;
+    }
+    if let Err(r) = require_unlock_if_pin_set(&state, &headers) {
+        return r;
+    }
     match state.app.store.set_setting_str("terms_accepted", "1") {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "accepted": true }))).into_response(),
-        Err(err) => (
+        Err(_) => ipc_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "code": "INTERNAL_ERROR", "message": err.to_string() })),
-        )
-            .into_response(),
+            "INTERNAL_ERROR",
+            "failed to save terms acceptance",
+        ),
     }
 }
 
@@ -231,98 +491,117 @@ async fn setup_relay_and_pin(
     State(state): State<IpcState>,
     Json(req): Json<SetupRelayAndPinRequest>,
 ) -> Response {
-    if state.app.store.has_active_device().unwrap_or(false) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "ALREADY_PAIRED",
-                "message": "Setup is locked because a phone is already paired. Uninstall and reinstall Leash to change setup."
-            })),
-        )
-            .into_response();
+    // Only permitted during initial setup (`!has_pin && !has_active_device`), fail closed on DB error (`SEC-09`).
+    if let Err(r) = check_not_paired_fail_closed(
+        &state,
+        "Setup is locked because a phone is already paired.",
+    ) {
+        return r;
+    }
+    match state.app.store.has_pin_checked() {
+        Ok(true) => {
+            return ipc_err(
+                StatusCode::FORBIDDEN,
+                "PIN_ALREADY_SET",
+                "PIN is already configured and cannot be overwritten via initial setup.",
+            );
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return ipc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_ERROR",
+                "failed to verify PIN state",
+            );
+        }
     }
 
-    let url = req.relay_url.trim().trim_end_matches('/');
-    let tok = req.relay_token.trim();
-    if url.is_empty() || !url.starts_with("https://") {
-        return (
+    let pin = Zeroizing::new(req.pin);
+    if !is_valid_six_digit_pin(&pin) {
+        return ipc_err(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "INVALID_RELAY_URL",
-                "message": "Enter a valid Cloudflare Worker URL starting with https://."
-            })),
-        )
-            .into_response();
-    }
-    if tok.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "INVALID_RELAY_TOKEN",
-                "message": "Enter your Cloudflare relay token."
-            })),
-        )
-            .into_response();
-    }
-    if req.pin.len() != 6 || !req.pin.bytes().all(|b| b.is_ascii_digit()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "INVALID_PIN",
-                "message": "PIN must be exactly 6 digits."
-            })),
-        )
-            .into_response();
+            "INVALID_PIN",
+            "PIN must be exactly 6 digits.",
+        );
     }
 
-    // Verify relay reachability + token before saving anything.
-    if let Err(reason) = probe_relay(url, tok).await {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "code": "RELAY_CHECK_FAILED",
-                "message": reason
-            })),
-        )
-            .into_response();
+    let url = req.relay_url.trim();
+    let tok = Zeroizing::new(req.relay_token.trim().to_string());
+    let allow_local = cfg!(test)
+        || std::env::var("LAPTOPCONTROL_ALLOW_LOCAL_RELAY")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+    let (_, clean_url) = match crate::relay::validate_relay_url(url, allow_local) {
+        Ok(u) => u,
+        Err(msg) => return ipc_err(StatusCode::BAD_REQUEST, "INVALID_RELAY_URL", msg),
+    };
+    if let Err(msg) = crate::relay::validate_relay_token(&tok) {
+        return ipc_err(StatusCode::BAD_REQUEST, "INVALID_RELAY_TOKEN", msg);
     }
 
-    if let Err(err) = state.app.store.set_pin(&req.pin) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "code": "PIN_SAVE_FAILED", "message": err.to_string() })),
-        )
-            .into_response();
+    let room_id = generate_room_id();
+
+    // Non-evicting HTTPS GET /relay/probe before persisting anything (`SEC-01`).
+    if let Err(reason) = probe_relay(&clean_url, &tok, Some(&room_id)).await {
+        return ipc_err(StatusCode::BAD_GATEWAY, "RELAY_CHECK_FAILED", reason);
     }
 
     if let Some(relay) = &state.relay {
-        if let Err(err) = relay.save_and_connect(RelayConfig {
-            relay_url: url.to_string(),
+        if let Err(_) = relay.save_and_connect(RelayConfig {
+            relay_url: clean_url.clone(),
             relay_token: tok.to_string(),
+            room_id: room_id.clone(),
         }) {
-            return (
+            return ipc_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "code": "RELAY_SAVE_FAILED", "message": err.to_string() })),
-            )
-                .into_response();
+                "RELAY_SAVE_FAILED",
+                "failed to persist relay configuration",
+            );
         }
+    }
+
+    if let Err(_) = state.app.store.set_pin(&pin) {
+        return ipc_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PIN_SAVE_FAILED",
+            "failed to save PIN",
+        );
     }
 
     let _ = state.app.store.create_pairing_token();
     let _ = state
         .app
         .store
-        .log_activity("Cloud relay verified & PIN set", url, false);
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        .log_activity("Cloud relay verified & PIN set", &clean_url, false);
+
+    let unlock_token = state.unlock_sessions.issue();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "unlock_token": unlock_token,
+            "room_id": room_id
+        })),
+    )
+        .into_response()
 }
 
 async fn verify_pin(
     State(state): State<IpcState>,
     Json(req): Json<VerifyPinRequest>,
 ) -> Response {
-    match state.app.store.verify_pin(&req.pin) {
-        Ok(res) => {
+    let pin = Zeroizing::new(req.pin);
+    if !is_valid_six_digit_pin(&pin) {
+        return ipc_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PIN",
+            "PIN must be exactly 6 digits.",
+        );
+    }
+    match state.app.store.verify_pin(&pin) {
+        Ok(mut res) => {
             let status = if res.ok {
+                res.unlock_token = Some(state.unlock_sessions.issue());
                 StatusCode::OK
             } else if res.retry_after_secs > 0 && res.locked_until_unix > 0 {
                 StatusCode::TOO_MANY_REQUESTS
@@ -331,35 +610,65 @@ async fn verify_pin(
             };
             (status, Json(res)).into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "code": "PIN_ERROR", "message": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => ipc_err(StatusCode::BAD_REQUEST, "PIN_ERROR", err.to_string()),
     }
 }
 
-async fn get_helper_state(State(state): State<IpcState>) -> Response {
-    let has_device = state.app.store.has_active_device().unwrap_or(false);
-    let (token, expires_at) = if has_device {
-        (String::new(), 0)
+async fn get_helper_state(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    let has_device = match state.app.store.has_active_device() {
+        Ok(v) => v,
+        Err(_) => {
+            return ipc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_ERROR",
+                "failed to verify pairing state",
+            );
+        }
+    };
+    let pin_set = match state.app.store.has_pin_checked() {
+        Ok(v) => v,
+        Err(_) => {
+            return ipc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_ERROR",
+                "failed to verify PIN state",
+            );
+        }
+    };
+
+    let unlocked = !pin_set || has_valid_unlock(&state, &headers);
+    let (local_ip, tailscale_ip) = detect_addresses_async().await;
+    let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
+    let room_id = state.relay.as_ref().and_then(|r| r.current_room_id());
+
+    // Redact pairing QR payload & room ID unless unlocked (or no PIN set yet) (`SEC-09`).
+    let (qr_payload, qr_expires_at, visible_room_id) = if has_device || !unlocked {
+        (String::new(), 0, None)
     } else {
-        match state.app.store.active_pairing_token() {
+        let (token, expires_at) = match state.app.store.active_pairing_token() {
             Ok(Some(pair)) => pair,
             _ => match state.app.store.create_pairing_token() {
                 Ok(pair) => pair,
                 Err(_) => {
-                    return (
+                    return ipc_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({
-                            "code": "INTERNAL_ERROR",
-                            "message": "failed to load or generate pairing token"
-                        })),
-                    )
-                        .into_response();
+                        "INTERNAL_ERROR",
+                        "failed to load or generate pairing token",
+                    );
                 }
             },
-        }
+        };
+        let payload = format_qr_payload(
+            &local_ip,
+            state.https_port,
+            &state.app.cert_fingerprint,
+            &token,
+            &state.app.laptop_name,
+            relay_url.as_deref(),
+            room_id.as_deref(),
+            state.app.e2ee.public_key_b64url(),
+        );
+        (payload, expires_at, room_id)
     };
 
     let paired_devices = state
@@ -371,8 +680,6 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
         .map(HelperDeviceView::from)
         .collect();
     let recent_activity = state.app.store.list_recent_activity(12).unwrap_or_default();
-    let (local_ip, tailscale_ip) = detect_addresses();
-    let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
     let relay_snap = state
         .relay
         .as_ref()
@@ -382,16 +689,6 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
             error: None,
         });
     let (pin_failed_attempts, pin_locked_until) = state.app.store.pin_lockout_state();
-    let qr_payload = if has_device {
-        String::new()
-    } else {
-        format_qr_payload(
-            &state.app.laptop_name,
-            &token,
-            &state.app.cert_fingerprint,
-            relay_url.as_deref(),
-        )
-    };
 
     let resp = HelperStateResponse {
         laptop_name: state.app.laptop_name.clone(),
@@ -400,18 +697,21 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
         local_address: format!("{local_ip}:{}", state.https_port),
         tailscale_address: tailscale_ip.map(|ip| format!("{ip}:{}", state.https_port)),
         relay_url,
+        room_id: visible_room_id,
         relay_status: relay_snap.state,
         relay_error: relay_snap.error,
         connection_type: state.app.connection_type(),
         terms_accepted: state.app.store.terms_accepted(),
-        pin_set: state.app.store.has_pin(),
+        pin_set,
         setup_complete: state.app.store.setup_complete(),
         pin_failed_attempts,
         pin_locked_until,
         paused: state.app.is_paused(),
         camera_enabled: state.app.is_camera_enabled(),
+        mdns_enabled: state.app.is_mdns_enabled(),
+        unlocked,
         qr_payload,
-        qr_expires_at: expires_at,
+        qr_expires_at,
         paired_devices,
         scheduled_power: state.app.power.current_scheduled(),
         recent_activity,
@@ -420,20 +720,21 @@ async fn get_helper_state(State(state): State<IpcState>) -> Response {
     (StatusCode::OK, Json(resp)).into_response()
 }
 
-async fn refresh_pairing(State(state): State<IpcState>) -> Response {
-    if state.app.store.has_active_device().unwrap_or(false) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "ALREADY_PAIRED",
-                "message": "This laptop is already paired with one phone. Uninstall and reinstall Leash to pair a different phone."
-            })),
-        )
-            .into_response();
+async fn refresh_pairing(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_unlock_if_pin_set(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = check_not_paired_fail_closed(
+        &state,
+        "This laptop is already paired with one phone. Unpair from the Windows app first.",
+    ) {
+        return r;
     }
     match state.app.store.create_pairing_token() {
         Ok((token, expires_at)) => {
+            let (local_ip, _) = detect_addresses_async().await;
             let relay_url = state.relay.as_ref().and_then(|r| r.current_url());
+            let room_id = state.relay.as_ref().and_then(|r| r.current_room_id());
             let _ = state.app.store.log_activity(
                 "Pairing QR rotated",
                 "One-time code valid for 60 seconds",
@@ -443,48 +744,103 @@ async fn refresh_pairing(State(state): State<IpcState>) -> Response {
                 StatusCode::OK,
                 Json(RefreshPairingResponse {
                     qr_payload: format_qr_payload(
-                        &state.app.laptop_name,
-                        &token,
+                        &local_ip,
+                        state.https_port,
                         &state.app.cert_fingerprint,
+                        &token,
+                        &state.app.laptop_name,
                         relay_url.as_deref(),
+                        room_id.as_deref(),
+                        state.app.e2ee.public_key_b64url(),
                     ),
                     qr_expires_at: expires_at,
                 }),
             )
                 .into_response()
         }
-        Err(_) => (
+        Err(_) => ipc_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "code": "INTERNAL_ERROR",
-                "message": "failed to create pairing token"
-            })),
-        )
-            .into_response(),
+            "INTERNAL_ERROR",
+            "failed to create pairing token",
+        ),
     }
+}
+
+/// Emergency PIN-authenticated unpair/revocation endpoint (`SEC-18`).
+/// Revokes active devices, rotates `telemetry_key`, disconnects `/live` WS sockets,
+/// cancels pending power/lock/camera jobs, and clears unlock tokens.
+async fn unpair_device(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_unlock_if_pin_set(&state, &headers) {
+        return r;
+    }
+    let revoked_count = match state.app.store.revoke_all_active_devices() {
+        Ok(n) => n,
+        Err(_) => {
+            return ipc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_ERROR",
+                "failed to revoke paired phone",
+            );
+        }
+    };
+    if let Err(_) = state.app.e2ee.rotate_telemetry_key() {
+        return ipc_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "KEY_ROTATE_FAILED",
+            "device revoked, but failed to rotate telemetry key",
+        );
+    }
+    state.app.power.cancel();
+    state.app.power.clear_pending_helper_lock();
+    state.app.camera_queue.clear_all();
+    state.app.disconnect_all_live_clients();
+    state.unlock_sessions.clear();
+    let _ = state.app.store.create_pairing_token();
+    let _ = state.app.store.log_activity(
+        "Phone unpaired",
+        &format!("Revoked {revoked_count} device(s) and rotated telemetry key"),
+        true,
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "revoked_count": revoked_count
+        })),
+    )
+        .into_response()
 }
 
 async fn revoke_device(
     State(_state): State<IpcState>,
     Path(_device_id): Path<String>,
 ) -> Response {
-    (
+    ipc_err(
         StatusCode::FORBIDDEN,
-        Json(serde_json::json!({
-            "code": "ONE_PHONE_ONLY",
-            "message": "Leash allows one paired phone. To change phones, uninstall and reinstall Leash on Windows."
-        })),
+        "ONE_PHONE_ONLY",
+        "Use PIN-authenticated POST /internal/unpair to revoke the paired phone.",
     )
-        .into_response()
 }
 
 async fn update_settings(
     State(state): State<IpcState>,
+    headers: HeaderMap,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> Response {
+    if let Err(r) = require_unlock_if_pin_set(&state, &headers) {
+        return r;
+    }
+
     if let Some(paused) = req.paused {
         state.app.set_paused(paused);
         let _ = state.app.store.save_setting("paused", paused);
+        if paused {
+            state.app.power.cancel();
+            state.app.power.clear_pending_helper_lock();
+            state.app.camera_queue.clear_all();
+            state.app.disconnect_all_live_clients();
+            state.unlock_sessions.clear();
+        }
         let title = if paused {
             "Remote access paused"
         } else {
@@ -502,6 +858,9 @@ async fn update_settings(
             .app
             .store
             .save_setting("camera_enabled", camera_enabled);
+        if !camera_enabled {
+            state.app.camera_queue.clear_all();
+        }
         let title = if camera_enabled {
             "Camera capture enabled"
         } else {
@@ -513,11 +872,17 @@ async fn update_settings(
             .log_activity(title, "Updated from Windows tray window", !camera_enabled);
     }
 
+    if let Some(mdns_enabled) = req.mdns_enabled {
+        state.app.set_mdns_enabled(mdns_enabled);
+        let _ = state.app.store.save_setting("mdns_enabled", mdns_enabled);
+    }
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "paused": state.app.is_paused(),
-            "camera_enabled": state.app.is_camera_enabled()
+            "camera_enabled": state.app.is_camera_enabled(),
+            "mdns_enabled": state.app.is_mdns_enabled()
         })),
     )
         .into_response()
@@ -541,28 +906,100 @@ async fn get_pending_capture(State(state): State<IpcState>) -> Response {
         .into_response()
 }
 
+async fn lock_ack(
+    State(state): State<IpcState>,
+    body: Option<Json<LockAckRequest>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let safe_err = req.error.map(|e| sanitize_log_text(&e, 200));
+    state.app.power.record_lock_ack(req.locked, safe_err.clone());
+    if req.locked {
+        state.unlock_sessions.clear();
+        let _ = state
+            .app
+            .store
+            .log_activity("Workstation locked", "Confirmed by Windows tray helper", false);
+    } else {
+        let _ = state.app.store.log_activity(
+            "Workstation lock failed",
+            safe_err.as_deref().unwrap_or("Helper reported lock failure"),
+            true,
+        );
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
 async fn upload_captured_photo(
     State(state): State<IpcState>,
     Json(req): Json<UploadPhotoRequest>,
 ) -> Response {
+    if state.app.is_paused() {
+        return ipc_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_PAUSED",
+            "cannot upload photo while remote access is paused",
+        );
+    }
+    if !state.app.is_camera_enabled() {
+        return ipc_err(
+            StatusCode::FORBIDDEN,
+            "CAMERA_DISABLED",
+            "camera capture is disabled",
+        );
+    }
+    let Some(req_id) = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ipc_err(
+            StatusCode::BAD_REQUEST,
+            "REQUEST_ID_REQUIRED",
+            "upload must reference an active pending request_id",
+        );
+    };
+    let Some(expected_source) = state.app.camera_queue.pending_source(req_id) else {
+        return ipc_err(
+            StatusCode::NOT_FOUND,
+            "UNKNOWN_REQUEST_ID",
+            "no active pending capture matches request_id",
+        );
+    };
+    if expected_source != req.source {
+        return ipc_err(
+            StatusCode::BAD_REQUEST,
+            "SOURCE_MISMATCH",
+            "upload source does not match pending capture request",
+        );
+    }
+    let safe_note = sanitize_log_text(&req.note, 200);
+    if req.note.len() > 400 {
+        return ipc_err(StatusCode::BAD_REQUEST, "NOTE_TOO_LONG", "note exceeds maximum length");
+    }
+
     let bytes = match base64::engine::general_purpose::STANDARD.decode(req.image_base64.trim()) {
         Ok(b) if !b.is_empty() && b.len() <= 5 * 1024 * 1024 => b,
         _ => {
-            return (
+            return ipc_err(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "code": "INVALID_IMAGE",
-                    "message": "image_base64 must decode to 1 B..=5 MB"
-                })),
-            )
-                .into_response();
+                "INVALID_IMAGE",
+                "image_base64 must decode to 1 B..=5 MB",
+            );
         }
     };
+    if !is_valid_jpeg(&bytes) {
+        return ipc_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_JPEG",
+            "uploaded image must be a valid JPEG (FF D8 FF)",
+        );
+    }
 
     match state
         .app
         .photos
-        .save_photo(req.source, &bytes, &req.note, req.notice_shown)
+        .save_photo(req.source, &bytes, &safe_note, req.notice_shown)
     {
         Ok(Some(meta)) => {
             let title = if req.source == PhotoSource::WrongPassword {
@@ -573,54 +1010,47 @@ async fn upload_captured_photo(
             let notice_label = if req.notice_shown {
                 "Notice shown on laptop"
             } else {
-                "Notice pending"
+                "Notice NOT confirmed on laptop"
             };
             let _ = state.app.store.log_activity(
                 title,
-                &format!("{} · {notice_label} (encrypted)", req.note),
-                req.source == PhotoSource::WrongPassword,
+                &format!("{safe_note} · {notice_label} (encrypted)"),
+                req.source == PhotoSource::WrongPassword || !req.notice_shown,
             );
-            if let Some(id) = req.request_id.as_deref() {
-                state
-                    .app
-                    .camera_queue
-                    .complete(id, CaptureOutcome::Uploaded { photo_id: meta.id.clone() });
-            }
+            state.app.camera_queue.complete(
+                req_id,
+                CaptureOutcome::Uploaded {
+                    photo_id: meta.id.clone(),
+                    notice_shown: req.notice_shown,
+                },
+            );
             (StatusCode::OK, Json(serde_json::json!({ "photo": meta }))).into_response()
         }
         Ok(None) => {
-            // Skipped due to Event ID 4625 30-second cooldown.
-            if let Some(id) = req.request_id.as_deref() {
-                state.app.camera_queue.complete(
-                    id,
-                    CaptureOutcome::Failed {
-                        reason: "skipped due to wrong-password cooldown".to_string(),
-                    },
-                );
-            }
+            state.app.camera_queue.complete(
+                req_id,
+                CaptureOutcome::Failed {
+                    reason: "skipped due to wrong-password cooldown".to_string(),
+                },
+            );
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "skipped": true, "reason": "cooldown" })),
             )
                 .into_response()
         }
-        Err(err) => {
-            if let Some(id) = req.request_id.as_deref() {
-                state.app.camera_queue.complete(
-                    id,
-                    CaptureOutcome::Failed {
-                        reason: err.to_string(),
-                    },
-                );
-            }
-            (
+        Err(_) => {
+            state.app.camera_queue.complete(
+                req_id,
+                CaptureOutcome::Failed {
+                    reason: "failed to encrypt photo on laptop".to_string(),
+                },
+            );
+            ipc_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "code": "INTERNAL_ERROR",
-                    "message": format!("failed to encrypt photo: {err}")
-                })),
+                "INTERNAL_ERROR",
+                "failed to encrypt photo",
             )
-                .into_response()
         }
     }
 }
@@ -629,14 +1059,23 @@ async fn report_camera_failure(
     State(state): State<IpcState>,
     Json(req): Json<CameraFailedRequest>,
 ) -> Response {
+    let req_id = req.request_id.trim();
+    if state.app.camera_queue.pending_source(req_id).is_none() {
+        return ipc_err(
+            StatusCode::NOT_FOUND,
+            "UNKNOWN_REQUEST_ID",
+            "no active pending capture matches request_id",
+        );
+    }
+    let safe_reason = sanitize_log_text(&req.reason, 300);
     let _ = state
         .app
         .store
-        .log_activity("Camera capture failed", &req.reason, true);
+        .log_activity("Camera capture failed", &safe_reason, true);
     state.app.camera_queue.complete(
-        &req.request_id,
+        req_id,
         CaptureOutcome::Failed {
-            reason: req.reason,
+            reason: safe_reason,
         },
     );
     (StatusCode::OK, Json(serde_json::json!({ "recorded": true }))).into_response()
@@ -644,63 +1083,115 @@ async fn report_camera_failure(
 
 async fn update_relay(
     State(state): State<IpcState>,
+    headers: HeaderMap,
     Json(cfg): Json<RelayConfig>,
 ) -> Response {
-    if state.app.store.has_active_device().unwrap_or(false) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "ALREADY_PAIRED",
-                "message": "Relay settings are locked after pairing. Uninstall and reinstall Leash to change relay settings."
-            })),
-        )
-            .into_response();
+    if let Err(r) = require_unlock_if_pin_set(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = check_not_paired_fail_closed(
+        &state,
+        "Relay settings are locked after pairing. Unpair first to change relay settings.",
+    ) {
+        return r;
     }
     let Some(relay) = &state.relay else {
-        return (
+        return ipc_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"code":"RELAY_UNAVAILABLE","message":"relay manager not initialized"})),
-        )
-            .into_response();
+            "RELAY_UNAVAILABLE",
+            "relay manager not initialized",
+        );
     };
-    match relay.save_and_connect(cfg) {
-        Ok(()) => {
-            let url = relay.current_url();
-            let _ = state.app.store.log_activity(
-                "Cloudflare relay updated",
-                url.as_deref().unwrap_or("Disabled"),
-                false,
-            );
-            (StatusCode::OK, Json(serde_json::json!({ "relay_url": url }))).into_response()
+
+    if !cfg.relay_url.trim().is_empty() {
+        let allow_local = cfg!(test)
+            || std::env::var("LAPTOPCONTROL_ALLOW_LOCAL_RELAY")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+        let (_, clean_url) = match crate::relay::validate_relay_url(&cfg.relay_url, allow_local) {
+            Ok(u) => u,
+            Err(msg) => return ipc_err(StatusCode::BAD_REQUEST, "INVALID_RELAY_URL", msg),
+        };
+        let clean_tok = match crate::relay::validate_relay_token(&cfg.relay_token) {
+            Ok(t) => t,
+            Err(msg) => return ipc_err(StatusCode::BAD_REQUEST, "INVALID_RELAY_TOKEN", msg),
+        };
+        let room_id = if cfg.room_id.trim().is_empty() {
+            relay.current_room_id().unwrap_or_else(generate_room_id)
+        } else if is_valid_room_id(cfg.room_id.trim()) {
+            cfg.room_id.trim().to_string()
+        } else {
+            return ipc_err(StatusCode::BAD_REQUEST, "INVALID_ROOM_ID", "invalid room_id format");
+        };
+        if let Err(reason) = probe_relay(&clean_url, &clean_tok, Some(&room_id)).await {
+            return ipc_err(StatusCode::BAD_GATEWAY, "RELAY_CHECK_FAILED", reason);
         }
-        Err(err) => (
+        match relay.save_and_connect(RelayConfig {
+            relay_url: clean_url.clone(),
+            relay_token: clean_tok.to_string(),
+            room_id: room_id.clone(),
+        }) {
+            Ok(_) => {
+                let _ = state
+                    .app
+                    .store
+                    .log_activity("Cloudflare relay updated", &clean_url, false);
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "relay_url": clean_url, "room_id": room_id })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return ipc_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "RELAY_SAVE_FAILED",
+                    "failed to persist relay configuration",
+                );
+            }
+        }
+    }
+
+    match relay.save_and_connect(cfg) {
+        Ok(_) => {
+            let _ = state
+                .app
+                .store
+                .log_activity("Cloudflare relay updated", "Disabled", false);
+            (StatusCode::OK, Json(serde_json::json!({ "relay_url": serde_json::Value::Null }))).into_response()
+        }
+        Err(_) => ipc_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"code":"RELAY_SAVE_FAILED","message":err.to_string()})),
-        )
-            .into_response(),
+            "RELAY_SAVE_FAILED",
+            "failed to clear relay configuration",
+        ),
     }
 }
 
-/// Best-effort discovery of the laptop's real LAN IPv4 (skipping virtual/VPN adapters
-/// like CloudflareWARP `172.16.0.2`, Tailscale, WSL, Hyper-V, VMware, VirtualBox).
-fn detect_addresses() -> (String, Option<String>) {
-    static CACHED: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, String)>> =
-        std::sync::OnceLock::new();
+/// Non-blocking cached LAN IPv4 detection (`SEC-50`).
+async fn detect_addresses_async() -> (String, Option<String>) {
+    static CACHED: std::sync::OnceLock<Mutex<(Instant, String)>> = std::sync::OnceLock::new();
     let cache = CACHED.get_or_init(|| {
-        std::sync::Mutex::new((
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
             String::new(),
         ))
     });
-    if let Ok(guard) = cache.lock() {
-        if guard.0.elapsed() < std::time::Duration::from_secs(15) && !guard.1.is_empty() {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.elapsed() < Duration::from_secs(15) && !guard.1.is_empty() {
             return (guard.1.clone(), None);
         }
     }
 
-    let picked = detect_physical_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
-    if let Ok(mut guard) = cache.lock() {
-        guard.0 = std::time::Instant::now();
+    let picked = tokio::task::spawn_blocking(detect_physical_lan_ipv4)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Instant::now();
         guard.1 = picked.clone();
     }
     (picked, None)
@@ -708,6 +1199,7 @@ fn detect_addresses() -> (String, Option<String>) {
 
 #[cfg(target_os = "windows")]
 fn detect_physical_lan_ipv4() -> Option<String> {
+    let ps = win_security::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe").ok()?;
     let script = r#"
 Get-NetIPAddress -AddressFamily IPv4 |
   Where-Object {
@@ -718,7 +1210,7 @@ Get-NetIPAddress -AddressFamily IPv4 |
   Sort-Object @{Expression={if ($_.InterfaceAlias -match 'Wi-Fi|Wireless|Ethernet') {0} else {1}}} |
   Select-Object -First 1 -ExpandProperty IPAddress
 "#;
-    if let Ok(out) = std::process::Command::new("powershell.exe")
+    if let Ok(out) = std::process::Command::new(ps)
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
         .output()
     {

@@ -1,13 +1,20 @@
 //! Strict allow-listed power control manager with cancellable timed actions.
 //!
-//! No arbitrary shell commands are ever accepted. Only `lock`, `sleep`, `restart`,
-//! and `shutdown` are permitted.
+//! Hardening (`SEC-10`, `SEC-24`, `SEC-42`, `SEC-50`):
+//! - Resolves `shutdown.exe` and `rundll32.exe` strictly from `%SystemRoot%\System32`.
+//! - Runs blocking `shutdown.exe` inside `tokio::task::spawn_blocking`.
+//! - Tracks `task_id` on timed actions to eliminate post-sleep cancel/reschedule races.
+//! - Expires stale `pending_helper_lock` requests after 30s and records lock acknowledgements.
+//! - Checks paused flag before firing scheduled actions and clears pending lock on pause.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+
+const LOCK_REQUEST_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,40 +42,96 @@ pub struct ScheduledPower {
     pub execute_at_unix: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LockAckStatus {
+    pub ack_at_unix: i64,
+    pub locked: bool,
+    pub error: Option<String>,
+}
+
 struct InnerState {
     scheduled: Option<ScheduledPower>,
+    task_id: u64,
     task: Option<JoinHandle<()>>,
+    pending_helper_lock_at: Option<Instant>,
+    last_lock_ack: Option<LockAckStatus>,
 }
 
 #[derive(Clone)]
 pub struct PowerManager {
     inner: Arc<Mutex<InnerState>>,
-    pending_helper_lock: Arc<AtomicBool>,
+    next_task_id: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
     dry_run: bool,
 }
 
 impl PowerManager {
+    #[cfg(test)]
     pub fn new(dry_run: bool) -> Self {
+        Self::with_paused(dry_run, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_paused(dry_run: bool, paused: Arc<AtomicBool>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(InnerState {
                 scheduled: None,
+                task_id: 0,
                 task: None,
+                pending_helper_lock_at: None,
+                last_lock_ack: None,
             })),
-            pending_helper_lock: Arc::new(AtomicBool::new(false)),
+            next_task_id: Arc::new(AtomicU64::new(1)),
+            paused,
             dry_run,
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, InnerState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Consumes a pending helper lock request if one exists and is not stale (`<= 30s`).
     pub fn take_pending_helper_lock(&self) -> bool {
-        self.pending_helper_lock.swap(false, Ordering::SeqCst)
+        let mut guard = self.lock_inner();
+        let Some(queued_at) = guard.pending_helper_lock_at.take() else {
+            return false;
+        };
+        if queued_at.elapsed() <= LOCK_REQUEST_TTL {
+            true
+        } else {
+            warn!("Expired stale pending workstation lock request (> 30s)");
+            false
+        }
+    }
+
+    /// Clears any pending helper lock (e.g., on pause or unpair).
+    pub fn clear_pending_helper_lock(&self) {
+        let mut guard = self.lock_inner();
+        guard.pending_helper_lock_at = None;
+    }
+
+    /// Records the helper's lock-screen acknowledgement (`SEC-42`).
+    pub fn record_lock_ack(&self, locked: bool, error: Option<String>) {
+        let mut guard = self.lock_inner();
+        guard.last_lock_ack = Some(LockAckStatus {
+            ack_at_unix: chrono::Utc::now().timestamp(),
+            locked,
+            error,
+        });
+    }
+
+    #[cfg(test)]
+    pub fn last_lock_ack(&self) -> Option<LockAckStatus> {
+        self.lock_inner().last_lock_ack.clone()
     }
 
     pub fn current_scheduled(&self) -> Option<ScheduledPower> {
-        self.inner.lock().expect("power lock poisoned").scheduled.clone()
+        self.lock_inner().scheduled.clone()
     }
 
     pub fn cancel(&self) -> Option<PowerAction> {
-        let mut guard = self.inner.lock().expect("power lock poisoned");
+        let mut guard = self.lock_inner();
+        guard.task_id = guard.task_id.wrapping_add(1);
         if let Some(handle) = guard.task.take() {
             handle.abort();
         }
@@ -99,18 +162,28 @@ impl PowerManager {
             execute_at_unix,
         };
 
-        let mut guard = self.inner.lock().expect("power lock poisoned");
+        let my_task_id = self.next_task_id.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self.lock_inner();
         if let Some(old) = guard.task.take() {
             old.abort();
         }
+        guard.task_id = my_task_id;
 
         let mgr = self.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
+            tokio::time::sleep(Duration::from_secs(delay_seconds)).await;
             {
-                let mut g = mgr.inner.lock().expect("power lock poisoned");
+                let mut g = mgr.lock_inner();
+                // Race guard: only fire if this exact task is still the active scheduled job (`SEC-42`).
+                if g.task_id != my_task_id {
+                    return;
+                }
                 g.scheduled = None;
                 g.task = None;
+            }
+            if mgr.paused.load(Ordering::Relaxed) {
+                info!("Skipped scheduled power action {:?} because remote access is paused", action);
+                return;
             }
             if let Err(err) = mgr.execute_now(action) {
                 warn!("scheduled power action {:?} failed: {err}", action);
@@ -130,53 +203,77 @@ impl PowerManager {
 
         #[cfg(target_os = "windows")]
         {
-            use std::process::Command;
             match action {
                 PowerAction::Lock => {
-                    // Signal the signed-in helper in Session 1 to lock the workstation.
-                    self.pending_helper_lock.store(true, Ordering::SeqCst);
+                    let mut guard = self.lock_inner();
+                    guard.pending_helper_lock_at = Some(Instant::now());
                     info!("Queued workstation lock for signed-in helper");
                     Ok(())
                 }
                 PowerAction::Sleep => {
+                    let rundll = crate::win_security::system32_exe("rundll32.exe")
+                        .map_err(|e| format!("failed to resolve System32 rundll32.exe: {e}"))?;
                     // Delay slightly so the HTTP 200 response reaches the phone before suspend.
-                    tokio::spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                        if let Err(err) = Command::new("rundll32.exe")
-                            .args(["powrprof.dll,SetSuspendState", "0,0,0"])
-                            .spawn()
-                        {
-                            warn!("failed to invoke SetSuspendState: {err}");
-                        }
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = std::process::Command::new(rundll)
+                                .args(["powrprof.dll,SetSuspendState", "0,0,0"])
+                                .spawn()
+                            {
+                                warn!("failed to invoke SetSuspendState: {err}");
+                            }
+                        })
+                        .await;
                     });
                     info!("Scheduled immediate sleep");
                     Ok(())
                 }
                 PowerAction::Restart => {
-                    let status = Command::new("shutdown.exe")
-                        .args(["/r", "/t", "2"])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => {
-                            info!("Executed power action: restart (/t 2)");
-                            Ok(())
+                    let shutdown = crate::win_security::system32_exe("shutdown.exe")
+                        .map_err(|e| format!("failed to resolve System32 shutdown.exe: {e}"))?;
+                    tokio::spawn(async move {
+                        match tokio::task::spawn_blocking(move || {
+                            std::process::Command::new(shutdown)
+                                .args(["/r", "/t", "2"])
+                                .status()
+                        })
+                        .await
+                        {
+                            Ok(Ok(s)) if s.success() => {
+                                info!("Executed power action: restart (/t 2)");
+                            }
+                            Ok(Ok(s)) => {
+                                warn!("shutdown.exe /r exited with status {s}");
+                            }
+                            Ok(Err(e)) => warn!("failed to invoke shutdown.exe: {e}"),
+                            Err(e) => warn!("shutdown.exe task join error: {e}"),
                         }
-                        Ok(s) => Err(format!("shutdown.exe /r exited with status {s}")),
-                        Err(e) => Err(format!("failed to invoke shutdown.exe: {e}")),
-                    }
+                    });
+                    Ok(())
                 }
                 PowerAction::Shutdown => {
-                    let status = Command::new("shutdown.exe")
-                        .args(["/s", "/t", "2"])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => {
-                            info!("Executed power action: shutdown (/t 2)");
-                            Ok(())
+                    let shutdown = crate::win_security::system32_exe("shutdown.exe")
+                        .map_err(|e| format!("failed to resolve System32 shutdown.exe: {e}"))?;
+                    tokio::spawn(async move {
+                        match tokio::task::spawn_blocking(move || {
+                            std::process::Command::new(shutdown)
+                                .args(["/s", "/t", "2"])
+                                .status()
+                        })
+                        .await
+                        {
+                            Ok(Ok(s)) if s.success() => {
+                                info!("Executed power action: shutdown (/t 2)");
+                            }
+                            Ok(Ok(s)) => {
+                                warn!("shutdown.exe /s exited with status {s}");
+                            }
+                            Ok(Err(e)) => warn!("failed to invoke shutdown.exe: {e}"),
+                            Err(e) => warn!("shutdown.exe task join error: {e}"),
                         }
-                        Ok(s) => Err(format!("shutdown.exe /s exited with status {s}")),
-                        Err(e) => Err(format!("failed to invoke shutdown.exe: {e}")),
-                    }
+                    });
+                    Ok(())
                 }
             }
         }

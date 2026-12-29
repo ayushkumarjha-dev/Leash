@@ -23,11 +23,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.laptopcontrol.app.ui.model.ConnectionType
 import com.laptopcontrol.app.ui.theme.LaptopTheme
+import com.laptopcontrol.app.ui.theme.LeashControlBorder
 import com.laptopcontrol.app.ui.theme.Spacing
 
 @Composable
@@ -42,9 +43,9 @@ fun StatusBadge(
         modifier = modifier
             .clip(RoundedCornerShape(Spacing.chipCorner))
             .background(containerColor)
-            .border(1.dp, tint.copy(alpha = 0.25f), RoundedCornerShape(Spacing.chipCorner))
+            .border(1.dp, LeashControlBorder, RoundedCornerShape(Spacing.chipCorner))
             .padding(horizontal = 10.dp, vertical = 6.dp)
-            .semantics { contentDescription = "Status: $label" },
+            .clearAndSetSemantics { contentDescription = "Status: $label" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {

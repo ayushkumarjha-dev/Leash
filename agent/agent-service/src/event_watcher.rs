@@ -1,14 +1,18 @@
 //! Windows Security Event ID 4625 (failed logon) watcher.
 //!
-//! Reading the Security event log requires Administrator privileges and
-//! "Audit Logon" failure auditing to be enabled. When unavailable, the watcher
-//! logs a single clear warning and exits cleanly without crashing the service.
+//! Hardening (`SEC-10`, `SEC-21`, `SEC-50`):
+//! - Resolves `wevtutil.exe` strictly from `%SystemRoot%\System32` via `GetSystemDirectoryW`.
+//! - Filters Event 4625 XML for interactive `LogonType` values (`2`, `7`, `11`), rejecting
+//!   remote SMB/network/RDP probes (`3`, `10`, etc.).
+//! - Applies a monotonic 30-second cooldown BEFORE logging or enqueueing captures.
+//! - Retries transient `wevtutil` errors with exponential backoff instead of exiting permanently.
 
 use crate::camera_queue::CameraQueue;
-use crate::photos::PhotoSource;
+use crate::photos::{PhotoSource, WRONG_PASSWORD_COOLDOWN_SECS};
 use crate::store::Store;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// Extracts `<EventRecordID>12345</EventRecordID>` from wevtutil XML output.
@@ -19,6 +23,27 @@ pub fn parse_event_record_id(xml: &str) -> Option<u64> {
     let rest = &xml[start..];
     let end = rest.find(end_tag)?;
     rest[..end].trim().parse::<u64>().ok()
+}
+
+/// Extracts `<Data Name='LogonType'>2</Data>` (or double-quoted `Name="LogonType"`) from Event XML.
+pub fn parse_logon_type(xml: &str) -> Option<u32> {
+    for marker in ["Name='LogonType'>", "Name=\"LogonType\">"] {
+        if let Some(pos) = xml.find(marker) {
+            let rest = &xml[pos + marker.len()..];
+            if let Some(end) = rest.find("</Data>") {
+                return rest[..end].trim().parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+/// Returns true only for local interactive failed logon types:
+/// - `2`: Interactive console logon
+/// - `7`: Unlock workstation
+/// - `11`: CachedInteractive logon
+pub fn is_interactive_logon_type(logon_type: Option<u32>) -> bool {
+    matches!(logon_type, Some(2 | 7 | 11))
 }
 
 pub fn spawn_failed_logon_watcher(
@@ -32,22 +57,39 @@ pub fn spawn_failed_logon_watcher(
         tokio::spawn(async move {
             let mut last_record_id: Option<u64> = None;
             let mut initialized = false;
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut last_alert_at: Option<Instant> = None;
+            let mut error_backoff_secs: u64 = 5;
 
             loop {
-                interval.tick().await;
+                tokio::time::sleep(Duration::from_secs(if error_backoff_secs > 5 {
+                    error_backoff_secs
+                } else {
+                    5
+                }))
+                .await;
 
-                let xml = match query_latest_4625_xml() {
-                    Ok(Some(text)) => text,
-                    Ok(None) => {
+                let xml = match tokio::task::spawn_blocking(query_latest_4625_xml).await {
+                    Ok(Ok(Some(text))) => {
+                        error_backoff_secs = 5;
+                        text
+                    }
+                    Ok(Ok(None)) => {
+                        error_backoff_secs = 5;
                         initialized = true;
                         continue;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         warn!(
-                            "Event ID 4625 watcher disabled (needs Admin + Audit Logon enabled): {err}"
+                            retry_in_secs = error_backoff_secs,
+                            "Event ID 4625 watcher transient/access error (will retry): {err}"
                         );
-                        return;
+                        error_backoff_secs = (error_backoff_secs.saturating_mul(2)).min(60);
+                        continue;
+                    }
+                    Err(join_err) => {
+                        warn!("Event ID 4625 watcher task error: {join_err}");
+                        error_backoff_secs = (error_backoff_secs.saturating_mul(2)).min(60);
+                        continue;
                     }
                 };
 
@@ -68,9 +110,28 @@ pub fn spawn_failed_logon_watcher(
                 }
                 last_record_id = Some(record_id);
 
+                // Ignore non-interactive network/SMB/RDP probes (LogonType 3, 10, etc.).
+                let logon_type = parse_logon_type(&xml);
+                if !is_interactive_logon_type(logon_type) {
+                    continue;
+                }
+
+                // Enforce monotonic 30-second cooldown BEFORE logging or enqueueing (`SEC-21`).
+                let now = Instant::now();
+                if let Some(prev) = last_alert_at {
+                    if now.duration_since(prev) < Duration::from_secs(WRONG_PASSWORD_COOLDOWN_SECS)
+                    {
+                        continue;
+                    }
+                }
+                last_alert_at = Some(now);
+
                 let _ = store.log_activity(
                     "Wrong password detected",
-                    &format!("Security Event ID 4625 (record #{record_id})"),
+                    &format!(
+                        "Security Event ID 4625 (LogonType {}, record #{record_id})",
+                        logon_type.unwrap_or(0)
+                    ),
                     true,
                 );
 
@@ -92,11 +153,13 @@ pub fn spawn_failed_logon_watcher(
 
 #[cfg(target_os = "windows")]
 fn query_latest_4625_xml() -> Result<Option<String>, String> {
-    let out = std::process::Command::new("wevtutil")
+    let wevtutil = crate::win_security::system32_exe("wevtutil.exe")
+        .map_err(|e| format!("failed to resolve System32 wevtutil.exe: {e}"))?;
+    let out = std::process::Command::new(wevtutil)
         .args([
             "qe",
             "Security",
-            "/q:*[System[(EventID=4625)]]",
+            "/q:*[System[(EventID=4625)] and EventData[(Data[@Name='LogonType']='2' or Data[@Name='LogonType']='7' or Data[@Name='LogonType']='11')]]",
             "/c:1",
             "/rd:true",
             "/f:xml",

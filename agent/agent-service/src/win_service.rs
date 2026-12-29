@@ -1,8 +1,8 @@
 //! Windows Service Control Manager (SCM) integration via `windows-service`.
 //!
 //! When launched with `--service`, `agent-service` registers with the Windows SCM,
-//! reports `Running`, and handles `Stop` / `Shutdown` control events cleanly.
-//! Without `--service`, it runs in normal foreground console mode for local dev.
+//! reports `Running`, transitions through `StopPending` on `Stop`/`Shutdown`,
+//! removes `helper.token` cleanly (`SEC-50`), and reports `Stopped`.
 
 #[cfg(target_os = "windows")]
 pub mod imp {
@@ -33,6 +33,8 @@ pub mod imp {
     }
 
     fn run_service_inner() -> Result<()> {
+        crate::win_security::enable_dll_search_hardening();
+
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let status_handle =
@@ -63,7 +65,7 @@ pub mod imp {
 
         runtime.block_on(async move {
             tokio::select! {
-                res = crate::run_server() => {
+                res = crate::run_server(true) => {
                     if let Err(err) = res {
                         tracing::error!("server error: {err:#}");
                     }
@@ -73,6 +75,18 @@ pub mod imp {
                 }
             }
         });
+
+        let _ = status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::StopPending,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 1,
+            wait_hint: Duration::from_secs(5),
+            process_id: None,
+        });
+
+        crate::win_security::remove_helper_token(&crate::default_data_dir());
 
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,

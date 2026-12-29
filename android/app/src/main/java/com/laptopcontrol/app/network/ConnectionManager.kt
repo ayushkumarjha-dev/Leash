@@ -1,6 +1,6 @@
 package com.laptopcontrol.app.network
 
-import android.util.Log
+import com.laptopcontrol.app.security.AppLog
 import com.laptopcontrol.app.ui.model.ConnectionType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -9,9 +9,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -27,16 +31,19 @@ data class ResolvedEndpoint(
  * against the Cloudflare Worker relay IN PARALLEL.
  *
  * Security rules:
+ * - Rejects non-HTTPS schemes (never downgrades or silently rewrites `http://`).
  * - Local candidates ALWAYS use the certificate-pinned OkHttpClient (no redirects, no fallback).
  * - Relay `/health` ONLY wins if it explicitly reports `agent_online == true` (HTTP 200).
- * - If relay wins first, `raceResolve` returns immediately while local probes keep racing
- *   in `upgradeScope` (never blocking the caller on local timeouts).
+ * - Caps all HTTP response reads to prevent OOM DoS.
  */
 object ConnectionManager {
     private const val TAG = "LeashTiming"
+    const val MAX_JSON_BYTES = 256L * 1024L
+    const val MAX_PHOTO_BYTES = 10L * 1024L * 1024L
 
     val publicTlsClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionSpecs(listOf(ConnectionSpec.RESTRICTED_TLS))
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -46,10 +53,52 @@ object ConnectionManager {
             .build()
     }
 
+    fun readBodyCapped(body: ResponseBody?, maxBytes: Long): ByteArray {
+        if (body == null) return ByteArray(0)
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            throw IOException("Response exceeded size limit")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        body.byteStream().use { stream ->
+            while (true) {
+                val read = stream.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("Response exceeded size limit")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    internal fun requireHttpsEndpointUrl(addr: String, isRelay: Boolean): String? {
+        val trimmed = addr.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+        if (isRelay) {
+            return QrPayloadParser.validateRelayUrl(trimmed)
+        }
+        val normalized = if (trimmed.contains("://")) {
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return null
+            trimmed.trimEnd('/')
+        } else {
+            if (trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#')) {
+                return null
+            }
+            "https://${trimmed.trimEnd('/')}"
+        }
+        return if (normalized.startsWith("https://", ignoreCase = true)) normalized else null
+    }
+
     suspend fun raceResolve(
         localAddress: String,
         remoteUrl: String,
         pinnedClient: OkHttpClient,
+        roomId: String? = null,
         discoverLocal: (suspend () -> String?)? = null,
         upgradeScope: CoroutineScope? = null,
         onLocalUpgrade: ((ResolvedEndpoint) -> Unit)? = null,
@@ -72,26 +121,26 @@ object ConnectionManager {
             val wonFirst = firstWinner.complete(ep)
             if (!wonFirst && ep.type == ConnectionType.Local && onLocalUpgrade != null) {
                 if (localUpgraded.complete(true)) {
-                    Log.i(TAG, "local_upgrade_ready ms=${ep.resolveMs}")
+                    AppLog.i(TAG, "local_upgrade_ready ms=${ep.resolveMs}")
                     onLocalUpgrade(ep)
                 }
             }
         }
 
         val savedLocal = localAddress.trim()
-        if (savedLocal.isNotBlank()) {
+        val savedLocalUrl = requireHttpsEndpointUrl(savedLocal, isRelay = false)
+        if (savedLocalUrl != null) {
             remainingProbes.incrementAndGet()
             val job = probeScope.launch(Dispatchers.IO) {
                 try {
-                    val url = toHttpsUrl(savedLocal)
                     val t0 = System.currentTimeMillis()
-                    val ok = probePinnedLocalHealth(url, pinnedClient)
+                    val ok = probePinnedLocalHealth(savedLocalUrl, pinnedClient)
                     val ms = System.currentTimeMillis() - t0
-                    Log.i(TAG, "local_saved_probe ok=$ok ms=$ms")
+                    AppLog.i(TAG, "local_saved_probe ok=$ok ms=$ms")
                     if (ok) {
                         submitWinner(
                             ResolvedEndpoint(
-                                url,
+                                savedLocalUrl,
                                 ConnectionType.Local,
                                 pinnedClient,
                                 System.currentTimeMillis() - startMs,
@@ -113,22 +162,24 @@ object ConnectionManager {
                     val t0 = System.currentTimeMillis()
                     val discovered = runCatching { discoverLocal() }.getOrNull()?.trim().orEmpty()
                     val discMs = System.currentTimeMillis() - t0
-                    Log.i(TAG, "mdns_discovery found=${discovered.isNotBlank()} ms=$discMs")
+                    AppLog.i(TAG, "mdns_discovery found=${discovered.isNotBlank()} ms=$discMs")
                     if (discovered.isNotBlank() && discovered != savedLocal) {
-                        val url = toHttpsUrl(discovered)
-                        val p0 = System.currentTimeMillis()
-                        val ok = probePinnedLocalHealth(url, pinnedClient)
-                        val pMs = System.currentTimeMillis() - p0
-                        Log.i(TAG, "local_mdns_probe ok=$ok ms=$pMs")
-                        if (ok) {
-                            submitWinner(
-                                ResolvedEndpoint(
-                                    url,
-                                    ConnectionType.Local,
-                                    pinnedClient,
-                                    System.currentTimeMillis() - startMs,
-                                ),
-                            )
+                        val url = requireHttpsEndpointUrl(discovered, isRelay = false)
+                        if (url != null) {
+                            val p0 = System.currentTimeMillis()
+                            val ok = probePinnedLocalHealth(url, pinnedClient)
+                            val pMs = System.currentTimeMillis() - p0
+                            AppLog.i(TAG, "local_mdns_probe ok=$ok ms=$pMs")
+                            if (ok) {
+                                submitWinner(
+                                    ResolvedEndpoint(
+                                        url,
+                                        ConnectionType.Local,
+                                        pinnedClient,
+                                        System.currentTimeMillis() - startMs,
+                                    ),
+                                )
+                            }
                         }
                     }
                 } finally {
@@ -140,19 +191,19 @@ object ConnectionManager {
         }
 
         val remoteTrimmed = remoteUrl.trim()
-        if (remoteTrimmed.isNotBlank()) {
+        val remoteHttpsUrl = requireHttpsEndpointUrl(remoteTrimmed, isRelay = true)
+        if (remoteHttpsUrl != null) {
             remainingProbes.incrementAndGet()
             val job = probeScope.launch(Dispatchers.IO) {
                 try {
-                    val url = toHttpsUrl(remoteTrimmed)
                     val t0 = System.currentTimeMillis()
-                    val online = probeRelayAgentOnline(url, publicTlsClient)
+                    val online = probeRelayAgentOnline(remoteHttpsUrl, publicTlsClient, roomId)
                     val ms = System.currentTimeMillis() - t0
-                    Log.i(TAG, "relay_probe agent_online=$online ms=$ms")
+                    AppLog.i(TAG, "relay_probe agent_online=$online ms=$ms")
                     if (online) {
                         submitWinner(
                             ResolvedEndpoint(
-                                url,
+                                remoteHttpsUrl,
                                 ConnectionType.Remote,
                                 publicTlsClient,
                                 System.currentTimeMillis() - startMs,
@@ -178,11 +229,8 @@ object ConnectionManager {
         }
 
         if (winner == null || winner.type == ConnectionType.Local || onLocalUpgrade == null || upgradeScope == null) {
-            // Cancel losing probes immediately when Local won, nothing won, or caller did not ask for background upgrade.
             probeJobs.forEach { it.cancel() }
         } else {
-            // Relay won first: return IMMEDIATELY to the caller while local probes continue in upgradeScope.
-            // Cancel any remaining local probes as soon as one local candidate upgrades.
             upgradeScope.launch(Dispatchers.IO) {
                 if (localUpgraded.await()) {
                     localJobs.forEach { it.cancel() }
@@ -193,57 +241,53 @@ object ConnectionManager {
         return winner
     }
 
-    /** Pairing helper: resolves either pinned local or relay (allows pairing over relay even without /live). */
     suspend fun resolveForPairing(
         localAddress: String,
         remoteUrl: String,
         pinnedClient: OkHttpClient,
+        roomId: String? = null,
         discoverLocal: (suspend () -> String?)? = null,
     ): ResolvedEndpoint? = raceResolve(
         localAddress = localAddress,
         remoteUrl = remoteUrl,
         pinnedClient = pinnedClient,
+        roomId = roomId,
         discoverLocal = discoverLocal,
         upgradeScope = null,
         onLocalUpgrade = null,
     )
 
-    private fun toHttpsUrl(addr: String): String =
-        "https://${addr.removePrefix("https://").removePrefix("http://").trimEnd('/')}"
-
-    /**
-     * Probes local `/health` strictly through the certificate-pinned TLS client.
-     * Any cert mismatch throws SSLHandshakeException/CertificateException and returns false.
-     */
     private fun probePinnedLocalHealth(baseUrl: String, pinnedClient: OkHttpClient): Boolean = try {
         val req = Request.Builder().url("$baseUrl/health").get().build()
         pinnedClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return false
-            val body = resp.body?.string().orEmpty()
+            val body = String(readBodyCapped(resp.body, MAX_JSON_BYTES), Charsets.UTF_8)
             runCatching { JSONObject(body).optString("status") == "ok" }.getOrDefault(false)
         }
     } catch (e: Exception) {
-        Log.i(TAG, "local_probe_err=${e.javaClass.simpleName}:${e.message}")
+        AppLog.i(TAG, "local_probe_err=${e.javaClass.simpleName}")
         false
     }
 
-    /**
-     * Probes relay `/health` and ONLY returns true when the Worker confirms `agent_online == true`
-     * (HTTP 200). An HTTP 503 or missing `agent_online` flag does NOT count as connected.
-     */
-    private fun probeRelayAgentOnline(baseUrl: String, client: OkHttpClient): Boolean = try {
-        val req = Request.Builder().url("$baseUrl/health").get().build()
-        client.newCall(req).execute().use { resp ->
+    private fun probeRelayAgentOnline(
+        baseUrl: String,
+        client: OkHttpClient,
+        roomId: String? = null,
+    ): Boolean = try {
+        val reqBuilder = Request.Builder().url("$baseUrl/health").get()
+        if (!roomId.isNullOrBlank()) {
+            reqBuilder.header(com.laptopcontrol.app.security.E2eeCrypto.HEADER_RELAY_ROOM, roomId)
+        }
+        client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
-                Log.i(TAG, "relay_probe_http=${resp.code}")
+                AppLog.i(TAG, "relay_probe_http=${resp.code}")
                 return false
             }
-            val body = resp.body?.string().orEmpty()
-            val json = JSONObject(body)
-            json.optBoolean("agent_online", false)
+            val body = String(readBodyCapped(resp.body, MAX_JSON_BYTES), Charsets.UTF_8)
+            runCatching { JSONObject(body).optBoolean("agent_online", false) }.getOrDefault(false)
         }
     } catch (e: Exception) {
-        Log.i(TAG, "relay_probe_err=${e.javaClass.simpleName}:${e.message}")
+        AppLog.i(TAG, "relay_probe_err=${e.javaClass.simpleName}")
         false
     }
 }

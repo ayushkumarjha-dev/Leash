@@ -21,7 +21,7 @@
 | **Website stack** | React 19, TypeScript, Vite 6, Tailwind CSS 4 (Cloudflare Pages) |
 | **AppUserModelID (Windows)** | `Leash.Desktop` |
 | **Windows Service name** | `LaptopControlService` *(DisplayName: `Leash Background Service`)* |
-| **Network ports** | TCP `8443` (HTTPS/WSS device API, Private firewall profile), TCP `8444` (loopback IPC), TCP `48445` (loopback single-instance wake) |
+| **Network ports** | TCP `8443` (HTTPS/WSS device API, Private firewall profile, `program=` + `localsubnet`), TCP `8444` (loopback IPC with `X-Helper-Token` + `X-Unlock-Token`), single-instance wake via Win32 `Local\LeashWakeEvent` |
 | **Local data directory** | `C:\ProgramData\LaptopControl\` *(removed completely on Uninstall)* |
 
 > **Security reminder:** Never commit `RELAY_TOKEN`, Cloudflare API tokens, `relay.json`, `helper.token`, `*.pem`, `*.key`, `*.db`, or Android keystores to Git. All are excluded in [.gitignore](../.gitignore).
@@ -130,7 +130,7 @@ f:\Laptop\
 │   ├── agent-service/              # Windows SCM background service (LeashService.exe)
 │   │   ├── build.rs                # Embeds leash.ico + PE VERSIONINFO via rc.exe
 │   │   └── src/
-│   │       ├── main.rs             # Service/CLI entrypoint + 10 unit tests
+│   │       ├── main.rs             # Service/CLI entrypoint + unit tests (16 passed in agent-service)
 │   │       ├── win_service.rs      # Windows Service Control Manager integration
 │   │       ├── api.rs              # Axum HTTPS/WSS router (/health, /pair, /status, /live, /power, /camera, /photos)
 │   │       ├── auth.rs             # ECDSA P-256 signature + timestamp + nonce verification
@@ -147,7 +147,7 @@ f:\Laptop\
 │   ├── agent-helper/               # Native desktop app & tray helper (Leash.exe)
 │   │   ├── build.rs                # Embeds leash.ico + PE VERSIONINFO via rc.exe
 │   │   └── src/
-│   │       ├── main.rs             # Named mutex single-instance, wake listener :48445, silent --background, re-lock
+│   │       ├── main.rs             # Named mutex single-instance, Local\LeashWakeEvent wake, silent --background, re-lock
 │   │       ├── ui.rs               # Terms, Cloud+PIN, 60s QR ring, Connected, PIN Lock, single-device Dashboard
 │   │       ├── theme.rs            # Warm-ivory & ink design tokens + bundled fonts
 │   │       ├── tray.rs             # Leash logo tray icon + status dot
@@ -216,7 +216,7 @@ f:\Laptop\
   - `HKCU\Software\Classes\AppUserModelId\Leash.Desktop` (`DisplayName = Leash`, `IconUri = C:\Program Files\Leash\leash.ico`)
   - `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Leash` (`DisplayName`, `DisplayIcon`, `Publisher`, `DisplayVersion`, `EstimatedSize`, `UninstallString`)
   - Single startup entry: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Leash` → `"C:\Program Files\Leash\Leash.exe" --background`
-- **Surgical startup cleanup:** On install and uninstall, removes only entries whose exact name (`LaptopControlHelper`, `LaptopControl`, `Niyo`, `NiyoHelper`, `NiyoDesktop`, `LeashHelper`, plus `Leash` when uninstalling/resetting) or target path (`\Program Files\Leash\`, `\Program Files\LaptopControl\`, `\Program Files\Niyo\`, `\agent-helper.exe`, `\niyo.exe`) belongs to this app across:
+- **Surgical startup cleanup:** On install and uninstall, removes only entries whose target path matches strict canonical install-directory prefixes (`\Program Files\Leash\`, `\Program Files\LaptopControl\`, `\Program Files\Niyo\`, exact known helper executables) — never broad bare names or substring matches — across:
   - `HKCU`/`HKLM` `Run` & `RunOnce`, `HKLM\WOW6432Node\Run`
   - `HKCU`/`HKLM` `Explorer\StartupApproved\Run`
   - User & Common Startup folders (`*.lnk`)
@@ -233,7 +233,7 @@ f:\Laptop\
 - **Later launches:** Opens **PIN screen only** (Argon2id verified via IPC). After 5 wrong tries, enforces increasing delays: **30s → 60s → 120s → 300s → 600s**. Resetting a forgotten PIN requires uninstalling and reinstalling.
 - **Silent startup & single instance:**
   - `--background` starts hidden (`ShowWindow(SW_HIDE)` workaround for `eframe 0.29` on Windows) — zero visible window or taskbar button.
-  - Named mutex (`Local\LeashDesktopSingleInstance`) prevents duplicates. A second `--background` exits silently; a second interactive launch wakes the existing window via `127.0.0.1:48445` straight to the **PIN screen**.
+  - Named mutex (`Local\LeashDesktopSingleInstance`) prevents duplicates. A second `--background` exits silently; a second interactive launch wakes the existing window via Win32 `Local\LeashWakeEvent` straight to the **PIN screen**.
   - Closing the window hides it and re-locks to the **PIN screen** without stopping `LeashService.exe`, the relay, remote commands, or camera capture.
   - Tray menu (`Open Leash`, `Pause remote access`, `Quit Leash`) runs on a dedicated watcher thread so it works even while hidden. `Quit Leash` exits only `Leash.exe`, leaving `LeashService.exe` running.
 
@@ -246,7 +246,7 @@ f:\Laptop\
 | `helper.token` | Per-run 256-bit random IPC token required in `X-Helper-Token` header *(never commit)* |
 | `cert.pem` / `key.pem` | Laptop self-signed TLS certificate & private key *(never commit)* |
 | `photo.key` | 256-bit AES-GCM key encrypting captured photos *(never commit)* |
-| `photos/` | Encrypted JPEG files (`*.enc`), pruned after configured retention days (default 14) |
+| `photos/` | Encrypted JPEG files (`*.bin`, `LCP2` AES-256-GCM with photo ID AAD), pruned daily after configured retention days (default 14) |
 
 ---
 
@@ -339,7 +339,7 @@ Requires `X-Helper-Token: <contents of C:\ProgramData\LaptopControl\helper.token
 
 - **Owner-only use:** Intended strictly for devices you personally own.
 - **One phone only:** Enforced atomically in SQLite (`pair_single_device`), returning `409 ALREADY_PAIRED` / `403 ONE_PHONE_ONLY`.
-- **Relay isolation:** `RELAY_TOKEN` only authorizes the laptop's outbound WebSocket tunnel; it cannot execute commands or read photos without the paired phone's Keystore signing key.
+- **Security note (HEAD hardening):** On current `HEAD`, `agent-service` enforces protected DACLs on `C:\ProgramData\LaptopControl\` (`SYSTEM` + `Administrators` only; `helper.token` read-only for interactive user), DPAPI-wraps `photo.key`, `key.pem`, `e2ee.key`, and `relay.json`, uses non-evicting `GET /relay/probe`, enforces E2EE v1 (`X-Leash-E2EE: v1` + encrypted telemetry) over the relay (`403 E2EE_REQUIRED` on plaintext `POST /pair`), requires `X-Unlock-Token` on sensitive IPC routes (incl. emergency `POST /internal/unpair`), and records real `notice_shown` toast delivery outcomes. See [FULL_SECURITY_AND_A11Y_AUDIT_REPORT.md](../FULL_SECURITY_AND_A11Y_AUDIT_REPORT.md) for the pre-fix baseline.
 - **Local TLS pinning:** Android strictly checks the laptop's self-signed SHA-256 cert fingerprint before sending any request, with redirects disabled.
 - **Replay protection:** Timestamp window + SQLite-persisted unique nonces reject replayed signed requests.
 - **PIN protection:** Argon2id hash with escalating lockout delays (`30s / 60s / 120s / 300s / 600s` starting at the 5th wrong attempt).
@@ -382,7 +382,7 @@ $env:NODE_OPTIONS = "--no-network-family-autoselection --dns-result-order=ipv4fi
 ### 4. Download website (`site/`)
 ```powershell
 cd f:\Laptop\site
-npm install
+npm ci
 npm run build
 # Deploy to Cloudflare Pages:
 $env:NODE_OPTIONS = "--no-network-family-autoselection --dns-result-order=ipv4first"

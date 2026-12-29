@@ -3,10 +3,10 @@ package com.laptopcontrol.app.ui
 import android.app.Application
 import android.content.ContentValues
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.security.keystore.UserNotAuthenticatedException
-import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -19,7 +19,11 @@ import com.laptopcontrol.app.network.LaptopApiClient
 import com.laptopcontrol.app.network.MdnsDiscovery
 import com.laptopcontrol.app.network.PinnedTlsClient
 import com.laptopcontrol.app.network.QrPayloadParser
+import com.laptopcontrol.app.network.ResolvedEndpoint
+import com.laptopcontrol.app.security.AppLog
 import com.laptopcontrol.app.security.DeviceKeyManager
+import com.laptopcontrol.app.security.E2eeCrypto
+import com.laptopcontrol.app.security.PrefsCrypto
 import com.laptopcontrol.app.ui.model.ActionStatus
 import com.laptopcontrol.app.ui.model.ActivityLogEntry
 import com.laptopcontrol.app.ui.model.CapturedPhoto
@@ -34,6 +38,7 @@ import com.laptopcontrol.app.ui.model.PowerActionFeedback
 import com.laptopcontrol.app.ui.model.ScreenDataMode
 import com.laptopcontrol.app.ui.model.TimedPowerState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,12 +66,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeClient: LaptopApiClient? = null
     private var liveSocket: WebSocket? = null
-    private var prewarmedEndpoint: com.laptopcontrol.app.network.ResolvedEndpoint? = null
-    private var prewarmInFlight: kotlinx.coroutines.Job? = null
+    private var prewarmedEndpoint: ResolvedEndpoint? = null
+    private var prewarmInFlight: Job? = null
+    private var reconnectJob: Job? = null
     private var unlockedAtMs: Long = 0L
     private var authStartedAtMs: Long = 0L
     private var lastCachePersistMs: Long = 0L
     private var hydratedCacheOnce = false
+
+    @Volatile
+    private var isForeground: Boolean = true
+
+    @Volatile
+    private var isUnlocked: Boolean = false
 
     private val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
     private val dateTimeFormat = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
@@ -91,7 +103,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             while (true) {
                 delay(10_000)
-                if (_uiState.value.dataMode == ScreenDataMode.Online && activeClient != null) {
+                if (isForeground && isUnlocked &&
+                    _uiState.value.dataMode == ScreenDataMode.Online &&
+                    activeClient != null
+                ) {
                     flushPendingDeletes()
                     refreshPhotos(silent = true)
                     refreshActivity()
@@ -104,8 +119,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     state.copy(
                         notificationsEnabled = cfg.notificationsEnabled,
-                        wrongPasswordAlertEnabled = cfg.wrongPasswordAlertsEnabled,
-                        photoRetentionDays = cfg.photoRetentionDays,
                         pendingDeleteIds = cfg.pendingDeletePhotoIds,
                         photos = state.photos.map { it.copy(pendingDelete = it.id in cfg.pendingDeletePhotoIds) },
                     )
@@ -116,6 +129,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun onAppForegrounded() {
+        isForeground = true
+        val cfg = _config.value
+        if (isUnlocked && cfg != null && cfg.isPaired && cfg.certFingerprint.isNotBlank() && activeClient == null) {
+            connectLive(cfg, fromUnlock = false)
+        }
+    }
+
+    fun onAppBackgrounded() {
+        isForeground = false
+        liveSocket?.close(1000, "Background")
+        liveSocket = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _photoBitmaps.value = emptyMap()
+        _uiState.update { it.copy(isPhotoSessionVerified = false) }
+    }
+
+    fun lockSession() {
+        isUnlocked = false
+        liveSocket?.close(1000, "Locked")
+        liveSocket = null
+        activeClient = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _photoBitmaps.value = emptyMap()
+        _uiState.update { it.copy(isPhotoSessionVerified = false) }
+    }
+
+    fun grantPhotoSessionAuth() {
+        _uiState.update { it.copy(isPhotoSessionVerified = true) }
     }
 
     fun hydrateCachedTelemetry(cfg: PairingConfig) {
@@ -148,21 +194,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         authStartedAtMs = System.currentTimeMillis()
     }
 
-    /**
-     * Unauthenticated pre-connect race started immediately on launch (while the
-     * fingerprint prompt is visible). Sends ZERO signed requests, commands, or
-     * protected data before unlock succeeds.
-     */
     fun prewarmConnection(cfg: PairingConfig) {
         if (!cfg.isPaired || cfg.certFingerprint.isBlank()) return
         if (activeClient != null || prewarmedEndpoint != null || prewarmInFlight?.isActive == true) return
         prewarmInFlight = viewModelScope.launch {
             val t0 = System.currentTimeMillis()
-            val pinned = PinnedTlsClient.build(cfg.certFingerprint)
+            val pinned = runCatching { PinnedTlsClient.build(cfg.certFingerprint) }.getOrNull() ?: return@launch
             val resolved = ConnectionManager.raceResolve(
                 localAddress = cfg.localAddress,
                 remoteUrl = cfg.tailscaleAddress,
                 pinnedClient = pinned,
+                roomId = cfg.roomId.ifBlank { null },
                 discoverLocal = {
                     MdnsDiscovery.discoverFirst(
                         context = getApplication(),
@@ -175,7 +217,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
             prewarmedEndpoint = resolved
-            Log.i(
+            AppLog.i(
                 "LeashTiming",
                 "prewarm_done found=${resolved != null} type=${resolved?.type?.name ?: "none"} ms=${System.currentTimeMillis() - t0}",
             )
@@ -185,9 +227,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connectLive(cfg: PairingConfig, fromUnlock: Boolean = false) {
         if (!cfg.isPaired || cfg.certFingerprint.isBlank()) return
         if (fromUnlock) {
+            isUnlocked = true
             unlockedAtMs = System.currentTimeMillis()
             if (authStartedAtMs > 0L) {
-                Log.i("LeashTiming", "auth_ms=${unlockedAtMs - authStartedAtMs}")
+                AppLog.i("LeashTiming", "auth_ms=${unlockedAtMs - authStartedAtMs}")
             }
         }
         viewModelScope.launch {
@@ -199,15 +242,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            // Await any in-flight prewarm race started while the fingerprint prompt was visible.
             val resolveStart = System.currentTimeMillis()
             prewarmInFlight?.join()
             val endpoint = prewarmedEndpoint?.also { prewarmedEndpoint = null } ?: run {
-                val pinned = PinnedTlsClient.build(cfg.certFingerprint)
+                val pinned = runCatching { PinnedTlsClient.build(cfg.certFingerprint) }.getOrNull()
+                if (pinned == null) {
+                    _uiState.update {
+                        it.copy(
+                            dataMode = ScreenDataMode.Error,
+                            lastFeedbackMessage = "Saved TLS fingerprint is invalid. Unpair and re-pair.",
+                        )
+                    }
+                    return@launch
+                }
                 ConnectionManager.raceResolve(
                     localAddress = cfg.localAddress,
                     remoteUrl = cfg.tailscaleAddress,
                     pinnedClient = pinned,
+                    roomId = cfg.roomId.ifBlank { null },
                     discoverLocal = {
                         MdnsDiscovery.discoverFirst(
                             context = getApplication(),
@@ -220,7 +272,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     },
                 )
             }
-            Log.i(
+            AppLog.i(
                 "LeashTiming",
                 "endpoint_ready type=${endpoint?.type?.name ?: "none"} wait_ms=${System.currentTimeMillis() - resolveStart}",
             )
@@ -247,10 +299,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val result = withContext(Dispatchers.IO) {
                 val deviceId = cfg.deviceId.ifBlank { prefs.getOrCreateDeviceId() }
-                val api = LaptopApiClient(endpoint.baseUrl, deviceId, endpoint.client)
+                val api = buildApiClient(endpoint, deviceId, cfg)
                 val s0 = System.currentTimeMillis()
                 val statusRes = api.getStatus()
-                Log.i("LeashTiming", "status_fetch_ms=${System.currentTimeMillis() - s0} type=${endpoint.type.name}")
+                AppLog.i("LeashTiming", "status_fetch_ms=${System.currentTimeMillis() - s0} type=${endpoint.type.name}")
                 Triple(api, endpoint, statusRes)
             }
 
@@ -260,7 +312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeClient = api
                     applyStatusJson(json, resolvedEp.type, cfg)
                     if (unlockedAtMs > 0L) {
-                        Log.i(
+                        AppLog.i(
                             "LeashTiming",
                             "first_data_after_unlock_ms=${System.currentTimeMillis() - unlockedAtMs} via=${resolvedEp.type.name}",
                         )
@@ -272,16 +324,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     refreshActivity()
                 }
                 .onFailure { err ->
-                    Log.w("LeashTiming", "status_fetch_err=${err.javaClass.simpleName}:${err.message}")
+                    AppLog.w("LeashTiming", "status_fetch_err=${err.javaClass.simpleName}")
                     activeClient = null
-                    if (isKeystoreAuthExpired(err)) {
-                        _uiState.update { it.copy(needsBiometricReauth = true) }
-                    } else {
+                    if (!handleSecurityFailure(err)) {
                         _uiState.update {
                             it.copy(
                                 dataMode = ScreenDataMode.Offline,
                                 isCachedData = cfg.cachedTelemetry != null,
-                                lastFeedbackMessage = err.message,
+                                lastFeedbackMessage = safeErrorMessage(err, "Laptop offline"),
                                 laptop = it.laptop.copy(
                                     name = cfg.laptopName.ifBlank { "Laptop" },
                                     isOnline = false,
@@ -297,43 +347,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun buildApiClient(
+        endpoint: ResolvedEndpoint,
+        deviceId: String,
+        cfg: PairingConfig,
+    ): LaptopApiClient = LaptopApiClient(
+        baseUrl = endpoint.baseUrl,
+        deviceId = deviceId,
+        client = endpoint.client,
+        isRelay = endpoint.type == ConnectionType.Remote,
+        roomId = cfg.roomId.ifBlank { null },
+        laptopE2eePubKey = cfg.laptopE2eePubKey.ifBlank { null },
+        telemetryKeyB64Url = cfg.telemetryKey.ifBlank { null },
+    )
+
     private fun handleLocalUpgrade(
-        localEp: com.laptopcontrol.app.network.ResolvedEndpoint,
+        localEp: ResolvedEndpoint,
         cfg: PairingConfig,
     ) {
-        if (_uiState.value.laptop.connectionType == ConnectionType.Local && activeClient != null) {
+        if (!isUnlocked || (_uiState.value.laptop.connectionType == ConnectionType.Local && activeClient != null)) {
             return
         }
         viewModelScope.launch {
             val deviceId = withContext(Dispatchers.IO) { cfg.deviceId.ifBlank { prefs.getOrCreateDeviceId() } }
-            val localApi = LaptopApiClient(localEp.baseUrl, deviceId, localEp.client)
+            val localApi = buildApiClient(localEp, deviceId, cfg)
             val statusRes = withContext(Dispatchers.IO) { localApi.getStatus() }
             statusRes.onSuccess { json ->
                 liveSocket?.close(1000, "Upgraded to Local Wi-Fi")
                 activeClient = localApi
                 applyStatusJson(json, ConnectionType.Local, cfg)
                 startLiveWebSocket(localApi)
-                Log.i("LeashTiming", "upgraded_to_local url=${localEp.baseUrl}")
+                AppLog.i("LeashTiming", "upgraded_to_local")
+            }.onFailure { err ->
+                handleSecurityFailure(err)
             }
         }
     }
 
-    private var reconnectJob: kotlinx.coroutines.Job? = null
     private fun scheduleAutoReconnect(cfg: PairingConfig) {
-        if (reconnectJob?.isActive == true) return
+        if (!isForeground || !isUnlocked || reconnectJob?.isActive == true) return
         reconnectJob = viewModelScope.launch {
             val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
             var attempt = 0
-            while (activeClient == null && _config.value?.isPaired == true) {
+            while (isForeground && isUnlocked && activeClient == null && _config.value?.isPaired == true) {
                 val d = delays[attempt.coerceAtMost(delays.lastIndex)]
                 attempt++
                 delay(d)
-                if (activeClient != null || _config.value?.isPaired != true) return@launch
-                val pinned = PinnedTlsClient.build(cfg.certFingerprint)
+                if (!isForeground || !isUnlocked || activeClient != null || _config.value?.isPaired != true) {
+                    return@launch
+                }
+                val pinned = runCatching { PinnedTlsClient.build(cfg.certFingerprint) }.getOrNull() ?: return@launch
                 val found = ConnectionManager.raceResolve(
                     localAddress = cfg.localAddress,
                     remoteUrl = cfg.tailscaleAddress,
                     pinnedClient = pinned,
+                    roomId = cfg.roomId.ifBlank { null },
                     discoverLocal = {
                         MdnsDiscovery.discoverFirst(
                             context = getApplication(),
@@ -364,17 +432,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val deviceId = prefs.getOrCreateDeviceId()
                     val pinned = PinnedTlsClient.build(payload.fingerprintSha256)
                     val relayUrl = payload.relayUrl.orEmpty()
+                    val roomId = payload.roomId.orEmpty()
+                    val e2eeKey = payload.e2eePublicKeyB64.orEmpty()
+
                     val endpoint = ConnectionManager.resolveForPairing(
                         localAddress = "",
                         remoteUrl = relayUrl,
                         pinnedClient = pinned,
+                        roomId = roomId.ifBlank { null },
                         discoverLocal = {
                             MdnsDiscovery.discoverFirst(
                                 context = getApplication(),
                                 expectedFingerprint = payload.fingerprintSha256,
                             )
                         },
-                    ) ?: error("Could not reach your laptop on Wi-Fi or Cloudflare relay.")
+                    ) ?: error("Could not reach your laptop on Wi-Fi or relay.")
                     val discoveredLocal = if (endpoint.type == ConnectionType.Local) {
                         endpoint.baseUrl.removePrefix("https://").trimEnd('/')
                     } else {
@@ -391,13 +463,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "$manufacturer $modelRaw".trim()
                     }
 
-                    val api = LaptopApiClient(endpoint.baseUrl, deviceId, endpoint.client)
-                    api.pair(
+                    val pairClient = LaptopApiClient(
+                        baseUrl = endpoint.baseUrl,
+                        deviceId = deviceId,
+                        client = endpoint.client,
+                        isRelay = endpoint.type == ConnectionType.Remote,
+                        roomId = roomId.ifBlank { null },
+                        laptopE2eePubKey = e2eeKey.ifBlank { null },
+                    )
+                    val pairResponseText = pairClient.pair(
                         token = payload.token,
                         deviceName = modelRaw,
                         deviceModel = deviceModel,
                         publicKeySpkiB64 = pubKey,
                     ).getOrThrow()
+
+                    val telemetryKey = runCatching {
+                        JSONObject(pairResponseText).optString("telemetry_key", "")
+                    }.getOrDefault("").takeIf { it.isNotBlank() && E2eeCrypto.isValidTelemetryKeyBase64Url(it) }.orEmpty()
 
                     val resolvedLocal = discoveredLocal.orEmpty()
                     prefs.savePairing(
@@ -405,8 +488,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         certFingerprint = payload.fingerprintSha256,
                         localAddress = resolvedLocal,
                         tailscaleAddress = relayUrl,
+                        roomId = roomId,
+                        laptopE2eePubKey = e2eeKey,
+                        telemetryKey = telemetryKey,
                     )
-                    activeClient = api
+                    isUnlocked = true
+
                     val savedCfg = PairingConfig(
                         deviceId = deviceId,
                         isPaired = true,
@@ -414,22 +501,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         certFingerprint = payload.fingerprintSha256,
                         localAddress = resolvedLocal,
                         tailscaleAddress = relayUrl,
+                        roomId = roomId,
+                        laptopE2eePubKey = e2eeKey,
+                        telemetryKey = telemetryKey,
                         notificationsEnabled = _config.value?.notificationsEnabled ?: true,
-                        wrongPasswordAlertsEnabled = _config.value?.wrongPasswordAlertsEnabled ?: true,
-                        photoRetentionDays = _config.value?.photoRetentionDays ?: 14,
+                        wrongPasswordAlertsEnabled = true,
+                        photoRetentionDays = 14,
                         cachedTelemetry = null,
                         pendingDeletePhotoIds = emptySet(),
                     )
+                    val api = buildApiClient(endpoint, deviceId, savedCfg)
+                    activeClient = api
                     api.getStatus().onSuccess { statusJson ->
                         applyStatusJson(statusJson, endpoint.type, savedCfg)
                         startLiveWebSocket(api)
                         refreshPhotos()
                         refreshActivity()
+                    }.onFailure { err ->
+                        handleSecurityFailure(err)
                     }
                     payload.host
                 }
             }
             onResult(res)
+        }
+    }
+
+    fun unpairAndReset(onDone: () -> Unit) {
+        viewModelScope.launch {
+            liveSocket?.close(1000, "Unpaired")
+            liveSocket = null
+            activeClient = null
+            prewarmedEndpoint = null
+            prewarmInFlight?.cancel()
+            reconnectJob?.cancel()
+            isUnlocked = false
+            hydratedCacheOnce = false
+            synchronized(cpuRing) {
+                cpuRing.clear()
+                ramRing.clear()
+                tempRing.clear()
+            }
+            _photoBitmaps.value = emptyMap()
+            withContext(Dispatchers.IO) {
+                DeviceKeyManager.deleteKey()
+                prefs.clearPairing()
+                PrefsCrypto.deleteMasterKey()
+            }
+            _uiState.value = MainUiState()
+            onDone()
         }
     }
 
@@ -440,7 +560,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onFeedback("Laptop is offline")
             return
         }
-        // Prevent double submission while already sending.
         if (_uiState.value.powerFeedback[action]?.status == ActionStatus.Sending) return
 
         setPowerFeedback(action, ActionStatus.Sending, null)
@@ -471,8 +590,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.onFailure { err ->
-                setPowerFeedback(action, ActionStatus.Failed, err.message ?: "Command failed")
-                onFeedback("Power command failed: ${err.message}")
+                if (handleSecurityFailure(err)) {
+                    setPowerFeedback(action, ActionStatus.Idle, null)
+                    onFeedback("Verification required — please try again")
+                } else {
+                    val msg = safeErrorMessage(err, "Command failed")
+                    setPowerFeedback(action, ActionStatus.Failed, msg)
+                    onFeedback("Power command failed: $msg")
+                }
             }
         }
     }
@@ -497,7 +622,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(timedPower = null) }
                 onFeedback("Timed power action cancelled")
             }.onFailure { err ->
-                onFeedback("Cancel failed: ${err.message}")
+                if (handleSecurityFailure(err)) {
+                    onFeedback("Verification required — please try again")
+                } else {
+                    onFeedback("Cancel failed: ${safeErrorMessage(err, "Unable to cancel")}")
+                }
             }
         }
     }
@@ -525,9 +654,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshPhotos()
                 onFeedback("Photo captured and encrypted on laptop")
             }.onFailure { err ->
-                val msg = err.message ?: "Camera capture failed"
-                _uiState.update { it.copy(lastCaptureError = msg) }
-                onFeedback(msg)
+                if (handleSecurityFailure(err)) {
+                    onFeedback("Verification required — please try again")
+                } else {
+                    val msg = safeErrorMessage(err, "Camera capture failed")
+                    _uiState.update { it.copy(lastCaptureError = msg) }
+                    onFeedback(msg)
+                }
             }
         }
     }
@@ -536,12 +669,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(needsBiometricReauth = false) }
     }
 
+    fun clearKeyInvalidated() {
+        _uiState.update { it.copy(isKeyInvalidated = false) }
+    }
+
     fun retryAfterBiometric() {
         _uiState.update { it.copy(needsBiometricReauth = false) }
         val cfg = _config.value ?: return
         if (cfg.isPaired && cfg.certFingerprint.isNotBlank()) {
-            connectLive(cfg)
+            connectLive(cfg, fromUnlock = true)
         }
+    }
+
+    private fun handleSecurityFailure(err: Throwable?): Boolean {
+        if (DeviceKeyManager.isKeyInvalidated(err)) {
+            _uiState.update { it.copy(isKeyInvalidated = true) }
+            return true
+        }
+        if (isKeystoreAuthExpired(err)) {
+            _uiState.update { it.copy(needsBiometricReauth = true) }
+            return true
+        }
+        return false
     }
 
     private fun isKeystoreAuthExpired(err: Throwable?): Boolean {
@@ -566,49 +715,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = withContext(Dispatchers.IO) { api.listPhotos() }
             res.onSuccess { json ->
                 val pending = _uiState.value.pendingDeleteIds
-                val arr = JSONObject(json).optJSONArray("photos")
-                val items = buildList {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            val id = obj.optString("id")
-                            val source = if (obj.optString("source") == "wrong_password") {
-                                PhotoSource.WrongPassword
-                            } else {
-                                PhotoSource.Manual
+                val parsed = runCatching {
+                    val arr = JSONObject(json).optJSONArray("photos")
+                    buildList<CapturedPhoto> {
+                        if (arr != null) {
+                            val count = arr.length().coerceAtMost(MAX_PHOTO_LIST_ITEMS)
+                            for (i in 0 until count) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val id = obj.optString("id")
+                                if (!LaptopApiClient.isValidPhotoId(id)) continue
+                                val source = if (obj.optString("source") == "wrong_password") {
+                                    PhotoSource.WrongPassword
+                                } else {
+                                    PhotoSource.Manual
+                                }
+                                val created = obj.optLong("created_at_unix", 0L)
+                                val tsLabel = if (created > 0L) dateTimeFormat.format(Date(created * 1000L)) else "Unknown"
+                                val rel = if (created > 0L) timeFormat.format(Date(created * 1000L)) else "Unknown"
+                                val kb = (obj.optInt("size_bytes", 0) / 1024).coerceAtLeast(1)
+                                add(
+                                    CapturedPhoto(
+                                        id = id,
+                                        timestampLabel = tsLabel,
+                                        relativeTime = rel,
+                                        source = source,
+                                        cameraStatusNote = obj.optString("note").take(200),
+                                        sizeLabel = "$kb KB",
+                                        createdAtUnix = created,
+                                        pendingDelete = id in pending,
+                                    ),
+                                )
                             }
-                            val created = obj.optLong("created_at_unix", 0L)
-                            val tsLabel = if (created > 0L) dateTimeFormat.format(Date(created * 1000L)) else "Unknown"
-                            val rel = if (created > 0L) timeFormat.format(Date(created * 1000L)) else "Unknown"
-                            val kb = (obj.optInt("size_bytes", 0) / 1024).coerceAtLeast(1)
-                            add(
-                                CapturedPhoto(
-                                    id = id,
-                                    timestampLabel = tsLabel,
-                                    relativeTime = rel,
-                                    source = source,
-                                    cameraStatusNote = obj.optString("note"),
-                                    sizeLabel = "$kb KB",
-                                    createdAtUnix = created,
-                                    pendingDelete = id in pending,
-                                ),
-                            )
                         }
                     }
+                }.getOrElse {
+                    emptyList()
                 }
                 _uiState.update {
                     it.copy(
-                        photos = items,
+                        photos = parsed,
                         isLoadingPhotos = false,
                         photosError = null,
                     )
                 }
             }.onFailure { err ->
-                if (!silent) {
+                if (!handleSecurityFailure(err) && !silent) {
                     _uiState.update {
                         it.copy(
                             isLoadingPhotos = false,
-                            photosError = err.message ?: "Could not load photos",
+                            photosError = safeErrorMessage(err, "Could not load photos"),
                         )
                     }
                 }
@@ -617,10 +772,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deletePhotos(ids: List<String>, onFeedback: (String) -> Unit) {
-        if (ids.isEmpty()) return
+        val safeIds = ids.filter { LaptopApiClient.isValidPhotoId(it) }
+        if (safeIds.isEmpty()) return
         val api = activeClient
         if (api == null) {
-            val idSet = ids.toSet()
+            val idSet = safeIds.toSet()
             viewModelScope.launch {
                 prefs.addPendingDeleteIds(idSet)
                 _uiState.update { state ->
@@ -631,8 +787,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 onFeedback(
-                    if (ids.size == 1) "Offline — marked as Pending delete"
-                    else "Offline — ${ids.size} photos marked Pending delete",
+                    if (safeIds.size == 1) "Offline — marked as Pending delete"
+                    else "Offline — ${safeIds.size} photos marked Pending delete",
                 )
             }
             return
@@ -641,18 +797,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val deleted = mutableSetOf<String>()
             val pending = mutableSetOf<String>()
+            var authExpired = false
             withContext(Dispatchers.IO) {
-                for (id in ids) {
-                    val ok = api.deletePhoto(id).isSuccess
-                    if (ok) deleted.add(id) else pending.add(id)
+                for (id in safeIds) {
+                    val result = api.deletePhoto(id)
+                    if (result.isSuccess) {
+                        deleted.add(id)
+                    } else {
+                        val err = result.exceptionOrNull()
+                        if (handleSecurityFailure(err)) {
+                            authExpired = true
+                            break
+                        }
+                        pending.add(id)
+                    }
                 }
             }
-            if (pending.isNotEmpty()) {
-                prefs.addPendingDeleteIds(pending)
+            if (authExpired) {
+                onFeedback("Verification required — please try again")
+                return@launch
             }
-            if (deleted.isNotEmpty()) {
-                prefs.removePendingDeleteIds(deleted)
-            }
+            if (pending.isNotEmpty()) prefs.addPendingDeleteIds(pending)
+            if (deleted.isNotEmpty()) prefs.removePendingDeleteIds(deleted)
             _photoBitmaps.update { it - deleted }
             _uiState.update { state ->
                 val updatedPending = (state.pendingDeleteIds - deleted) + pending
@@ -676,14 +842,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun flushPendingDeletes() {
         val api = activeClient ?: return
-        val ids = _uiState.value.pendingDeleteIds.toList()
+        val ids = _uiState.value.pendingDeleteIds.filter { LaptopApiClient.isValidPhotoId(it) }
         if (ids.isEmpty()) return
         viewModelScope.launch {
             val removed = mutableSetOf<String>()
             withContext(Dispatchers.IO) {
                 for (id in ids) {
-                    if (api.deletePhoto(id).isSuccess) {
+                    val res = api.deletePhoto(id)
+                    if (res.isSuccess) {
                         removed.add(id)
+                    } else if (handleSecurityFailure(res.exceptionOrNull())) {
+                        break
                     }
                 }
             }
@@ -705,44 +874,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { api.getActivity() }
             res.onSuccess { json ->
-                val arr = JSONObject(json).optJSONArray("activity") ?: return@onSuccess
-                val items = buildList {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        val ts = obj.optLong("timestamp", 0L)
-                        val tsLabel = if (ts > 0L) timeFormat.format(Date(ts * 1000L)) else "—"
-                        add(
-                            ActivityLogEntry(
-                                id = obj.optLong("id").toString(),
-                                title = obj.optString("title"),
-                                detail = obj.optString("detail"),
-                                timestamp = tsLabel,
-                                isAlert = obj.optBoolean("is_alert", false),
-                            ),
-                        )
+                val items = runCatching {
+                    val arr = JSONObject(json).optJSONArray("activity") ?: return@runCatching null
+                    val count = arr.length().coerceAtMost(MAX_ACTIVITY_ITEMS)
+                    buildList<ActivityLogEntry> {
+                        for (i in 0 until count) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val ts = obj.optLong("timestamp", 0L)
+                            val tsLabel = if (ts > 0L) timeFormat.format(Date(ts * 1000L)) else "—"
+                            add(
+                                ActivityLogEntry(
+                                    id = obj.optLong("id").toString(),
+                                    title = obj.optString("title").take(120),
+                                    detail = obj.optString("detail").take(240),
+                                    timestamp = tsLabel,
+                                    isAlert = obj.optBoolean("is_alert", false),
+                                ),
+                            )
+                        }
                     }
-                }
+                }.getOrNull() ?: return@onSuccess
                 _uiState.update { it.copy(activityLog = items) }
+            }.onFailure { err ->
+                handleSecurityFailure(err)
             }
         }
     }
 
     fun loadPhotoBitmap(photoId: String) {
+        if (!_uiState.value.isPhotoSessionVerified || !LaptopApiClient.isValidPhotoId(photoId)) return
         if (_photoBitmaps.value.containsKey(photoId)) return
         val api = activeClient ?: return
         viewModelScope.launch {
-            val bitmap = withContext(Dispatchers.IO) {
-                api.downloadPhoto(photoId).getOrNull()?.let { bytes ->
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            val res = withContext(Dispatchers.IO) {
+                api.downloadPhoto(photoId).mapCatching { bytes ->
+                    decodeSampledBitmap(bytes, MAX_BITMAP_DIM_PX)?.asImageBitmap()
+                        ?: error("Could not decode image")
                 }
             }
-            if (bitmap != null) {
-                _photoBitmaps.update { it + (photoId to bitmap) }
+            res.onSuccess { bitmap ->
+                if (_uiState.value.isPhotoSessionVerified) {
+                    _photoBitmaps.update { it + (photoId to bitmap) }
+                }
+            }.onFailure { err ->
+                handleSecurityFailure(err)
             }
         }
     }
 
     fun savePhotoToGallery(photo: CapturedPhoto, onFeedback: (String) -> Unit) {
+        if (!LaptopApiClient.isValidPhotoId(photo.id)) {
+            onFeedback("Invalid photo identifier")
+            return
+        }
         val api = activeClient
         if (api == null) {
             onFeedback("Laptop is offline")
@@ -750,9 +934,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
+                val resolver = getApplication<Application>().contentResolver
+                var insertedUri: Uri? = null
                 runCatching {
                     val bytes = api.downloadPhoto(photo.id).getOrThrow()
-                    val resolver = getApplication<Application>().contentResolver
                     val values = ContentValues().apply {
                         put(MediaStore.Images.Media.DISPLAY_NAME, "Leash_${photo.id}.jpg")
                         put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -763,6 +948,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                         ?: error("Could not create gallery entry")
+                    insertedUri = uri
                     resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
                         ?: error("Could not save image bytes")
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -770,6 +956,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         resolver.update(uri, values, null, null)
                     }
+                }.onFailure {
+                    // Delete pending/incomplete MediaStore entry if saving fails.
+                    insertedUri?.let { uri -> runCatching { resolver.delete(uri, null, null) } }
                 }
             }
             res.onSuccess {
@@ -778,21 +967,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 onFeedback("Saved to Pictures/Leash")
             }.onFailure { err ->
-                onFeedback("Save failed: ${err.message}")
+                if (handleSecurityFailure(err)) {
+                    onFeedback("Verification required — please try again")
+                } else {
+                    onFeedback("Save failed: ${safeErrorMessage(err, "Unable to save image")}")
+                }
             }
         }
     }
 
     fun setNotifications(enabled: Boolean) {
         viewModelScope.launch { prefs.setNotificationsEnabled(enabled) }
-    }
-
-    fun setWrongPasswordAlerts(enabled: Boolean) {
-        viewModelScope.launch { prefs.setWrongPasswordAlerts(enabled) }
-    }
-
-    fun setRetentionDays(days: Int) {
-        viewModelScope.launch { prefs.setPhotoRetentionDays(days) }
     }
 
     fun setHistoryRange(range: HistoryRange) {
@@ -807,10 +992,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         liveSocket?.close(1000, "Reconnect")
         liveSocket = api.openLiveWebSocket(
             onSampleJson = { text -> applyTelemetrySampleJson(text) },
-            onClosedOrFailed = { reason ->
-                Log.w("LeashTiming", "ws_closed reason=$reason")
-                if (activeClient === api) {
-                    // Verify whether signed HTTP still works before flipping the dashboard Offline.
+            onClosedOrFailed = {
+                AppLog.w("LeashTiming", "ws_closed")
+                if (isForeground && isUnlocked && activeClient === api) {
                     viewModelScope.launch {
                         val cfg = _config.value
                         val alive = withContext(Dispatchers.IO) { api.getStatus() }
@@ -820,22 +1004,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 applyStatusJson(json, _uiState.value.laptop.connectionType, cfg)
                             }
                             delay(2_000)
-                            if (activeClient === api) {
+                            if (isForeground && isUnlocked && activeClient === api) {
                                 startLiveWebSocket(api)
                             }
                         }.onFailure { err ->
-                            Log.w("LeashTiming", "ws_verify_failed=${err.javaClass.simpleName}:${err.message}")
+                            AppLog.w("LeashTiming", "ws_verify_failed=${err.javaClass.simpleName}")
                             activeClient = null
-                            _uiState.update {
-                                it.copy(
-                                    dataMode = ScreenDataMode.Offline,
-                                    isCachedData = cfg?.cachedTelemetry != null,
-                                    cachedAtLabel = cfg?.cachedTelemetry?.let { c -> formatCachedLabel(c.cachedAtUnix) },
-                                    laptop = it.laptop.copy(isOnline = false),
-                                )
-                            }
-                            if (cfg != null && cfg.isPaired && cfg.certFingerprint.isNotBlank()) {
-                                scheduleAutoReconnect(cfg)
+                            if (!handleSecurityFailure(err)) {
+                                _uiState.update {
+                                    it.copy(
+                                        dataMode = ScreenDataMode.Offline,
+                                        isCachedData = cfg?.cachedTelemetry != null,
+                                        cachedAtLabel = cfg?.cachedTelemetry?.let { c -> formatCachedLabel(c.cachedAtUnix) },
+                                        laptop = it.laptop.copy(isOnline = false),
+                                    )
+                                }
+                                if (cfg != null && cfg.isPaired && cfg.certFingerprint.isNotBlank()) {
+                                    scheduleAutoReconnect(cfg)
+                                }
                             }
                         }
                     }
@@ -876,7 +1062,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         connectionType: ConnectionType,
         cfg: PairingConfig,
     ) {
-        val obj = JSONObject(rawJson)
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
         val stateStr = obj.optString("state", "online")
         val telemetry = obj.optJSONObject("telemetry")
         val battery = telemetry?.optJSONObject("battery")
@@ -901,6 +1087,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val batPct = battery?.optInt("percent", 0) ?: 0
         val charging = battery?.optBoolean("is_charging", false) ?: false
 
+        val hasRetention = obj.has("photo_retention_days")
+        val retentionDays = if (hasRetention) {
+            obj.optInt("photo_retention_days", 14).coerceIn(1, 365)
+        } else {
+            _uiState.value.photoRetentionDays
+        }
+        val hasWrongPwSetting = obj.has("wrong_password_alerts_enabled")
+        val wrongPwEnabled = if (hasWrongPwSetting) {
+            obj.optBoolean("wrong_password_alerts_enabled", true)
+        } else {
+            _uiState.value.wrongPasswordAlertEnabled
+        }
+
         persistTelemetryDebounced(cpu, ram, ramUsed, ramTotal, batPct, charging, temp, uptimeLabel)
 
         _uiState.update { current ->
@@ -911,8 +1110,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cachedAtLabel = null,
                 sensorTemperatureAvailable = temp != null,
                 timedPower = timed,
+                photoRetentionDays = retentionDays,
+                wrongPasswordAlertEnabled = wrongPwEnabled,
+                laptopSettingsLoaded = hasRetention || hasWrongPwSetting || current.laptopSettingsLoaded,
                 laptop = current.laptop.copy(
-                    name = obj.optString("laptop_name", cfg.laptopName),
+                    name = obj.optString("laptop_name", cfg.laptopName).take(80),
                     isOnline = stateStr != "offline",
                     connectionType = connectionType,
                     lastSeenLabel = "Just now",
@@ -940,10 +1142,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
         val uptimeLabel = formatUptime(telemetry.optLong("uptime_seconds", 0L))
-        val cpu = telemetry.optDouble("cpu_percent").toFloat()
-        val ram = telemetry.optDouble("ram_percent").toFloat()
-        val ramUsed = telemetry.optDouble("ram_used_gb").toFloat()
-        val ramTotal = telemetry.optDouble("ram_total_gb").toFloat()
+        val cpu = telemetry.optDouble("cpu_percent", 0.0).toFloat()
+        val ram = telemetry.optDouble("ram_percent", 0.0).toFloat()
+        val ramUsed = telemetry.optDouble("ram_used_gb", 0.0).toFloat()
+        val ramTotal = telemetry.optDouble("ram_total_gb", 0.0).toFloat()
         val batPct = battery?.optInt("percent") ?: _uiState.value.laptop.batteryPercent
         val charging = battery?.optBoolean("is_charging") ?: _uiState.value.laptop.isCharging
 
@@ -980,7 +1182,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): android.graphics.Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0 || w > MAX_IMAGE_SIDE_PX || h > MAX_IMAGE_SIDE_PX) return null
+        if (w.toLong() * h.toLong() > MAX_IMAGE_PIXELS) return null
+
+        val sampleSize = computeInSampleSize(w, h, maxDim)
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun safeErrorMessage(err: Throwable?, fallback: String): String {
+        if (err == null) return fallback
+        if (err is com.laptopcontrol.app.network.ApiHttpException) return err.message
+        return err.message
+            ?.filter { it >= ' ' && it != '\u007f' }
+            ?.take(140)
+            ?.takeIf { it.isNotBlank() && !it.contains("Exception") }
+            ?: fallback
+    }
+
     private fun appendCapped(ring: ArrayDeque<Float>, value: Float, max: Int) {
+        if (!value.isFinite()) return
         ring.addLast(value)
         while (ring.size > max) {
             ring.removeFirst()
@@ -1007,10 +1234,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return "Cached · ${dateTimeFormat.format(Date(epochSeconds * 1000L))}"
     }
 
-    private companion object {
-        const val MAX_HISTORY_SAMPLES = 450 // 15 min @ 2s interval
-    }
-
     private fun formatUptime(seconds: Long): String {
         val days = seconds / 86_400
         val hours = (seconds % 86_400) / 3_600
@@ -1020,6 +1243,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         liveSocket?.close(1000, "Cleared")
+        _photoBitmaps.value = emptyMap()
         super.onCleared()
+    }
+
+    companion object {
+        const val MAX_HISTORY_SAMPLES = 450 // 15 min @ 2s interval
+        const val MAX_PHOTO_LIST_ITEMS = 500
+        const val MAX_ACTIVITY_ITEMS = 200
+        const val MAX_BITMAP_DIM_PX = 2048
+        const val MAX_IMAGE_SIDE_PX = 8192
+        const val MAX_IMAGE_PIXELS = 40_000_000L
+
+        internal fun computeInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+            var sample = 1
+            var halfW = width
+            var halfH = height
+            while (halfW > maxDim || halfH > maxDim) {
+                sample *= 2
+                halfW /= 2
+                halfH /= 2
+            }
+            return sample.coerceAtLeast(1)
+        }
     }
 }

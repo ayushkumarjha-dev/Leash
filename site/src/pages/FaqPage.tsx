@@ -8,7 +8,7 @@ const FAQS = [
   },
   {
     q: "Can the Cloudflare relay token control my laptop?",
-    a: "No. RELAY_TOKEN only authenticates the outbound WebSocket tunnel between your laptop and your Cloudflare Worker. Every actual command (Lock, Sleep, Restart, Shutdown, Camera) must be signed by your paired phone's Android Keystore ECDSA P-256 key and verified against replay nonces.",
+    a: "No. RELAY_TOKEN only authenticates the outbound WSS tunnel between your laptop and your Cloudflare Worker. Every actual command (Lock, Sleep, Restart, Shutdown, Camera) must be signed by your paired phone's Android Keystore ECDSA P-256 key (hardware-backed when supported by your device) and verified against replay nonces. In v2.1.0, relay transport uses hop-by-hop TLS (WSS) rather than app-layer end-to-end encryption (planned for v2.2), so host only your own Worker.",
   },
   {
     q: "Can I pair more than one phone or revoke my phone from the dashboard?",
@@ -32,13 +32,14 @@ const FAQS = [
   },
   {
     q: "What are the current limitations?",
-    a: "A sleeping or powered-off laptop cannot receive commands; Windows may block camera access while the lock screen is active; some laptop motherboards do not expose CPU temperature sensors; and the Terms text is marked as a draft for review.",
+    a: "A sleeping or powered-off laptop cannot receive commands; Windows may block camera access and toast notifications while the lock screen or Focus Assist is active; some laptop motherboards do not expose CPU temperature sensors; relay traffic uses hop-by-hop TLS (WSS) until app-layer E2EE ships in v2.2; and the Terms text is marked DRAFT FOR REVIEW.",
   },
 ];
 
 export function FaqPage() {
   const sectionRef = useRef<HTMLElement>(null);
   const [allExpanded, setAllExpanded] = useState(false);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
 
   const toggleAll = () => {
     const next = !allExpanded;
@@ -46,6 +47,9 @@ export function FaqPage() {
       el.open = next;
     });
     setAllExpanded(next);
+    setStatusAnnouncement(
+      next ? `All ${FAQS.length} questions expanded.` : `All ${FAQS.length} questions collapsed.`,
+    );
   };
 
   const syncExpanded = () => {
@@ -57,6 +61,10 @@ export function FaqPage() {
 
   return (
     <div className="space-y-12">
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {statusAnnouncement}
+      </div>
+
       <section className="hero-enter space-y-4">
         <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">SECURITY &amp; FAQ</div>
         <h1
@@ -76,14 +84,13 @@ export function FaqPage() {
         aria-labelledby="faq-list-label"
         className="hero-enter-delay space-y-4"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h2 id="faq-list-label" className="text-sm font-semibold text-[#5e5d59]">
             {FAQS.length} questions
           </h2>
           <button
             type="button"
             onClick={toggleAll}
-            aria-expanded={allExpanded}
             className="leash-btn-secondary !min-h-[34px] text-xs cursor-pointer"
           >
             {allExpanded ? "Collapse all" : "Expand all"}
@@ -92,16 +99,16 @@ export function FaqPage() {
 
         <div className="divide-y divide-[#dedcd1] border-t border-b border-[#dedcd1]">
           {FAQS.map((item) => (
-            <details
-              key={item.q}
-              className="leash-accordion-item py-5"
-              onToggle={syncExpanded}
-            >
-              <summary className="text-sm font-semibold text-[#141413]">
-                <ChevronDown className="leash-accordion-chevron text-[#5e5d59]" aria-hidden="true" />
+            <details key={item.q} className="leash-accordion-item" onToggle={syncExpanded}>
+              <summary className="py-5 text-sm font-semibold text-[#141413]">
+                <ChevronDown
+                  className="leash-accordion-chevron text-[#5e5d59]"
+                  aria-hidden="true"
+                  focusable="false"
+                />
                 <span>{item.q}</span>
               </summary>
-              <p className="mt-3 pl-6 text-sm text-[#5e5d59] leading-relaxed max-w-3xl">
+              <p className="leash-wrap-anywhere pb-5 pl-6 text-sm text-[#5e5d59] leading-relaxed max-w-3xl">
                 {item.a}
               </p>
             </details>

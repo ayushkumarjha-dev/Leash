@@ -1,16 +1,21 @@
 package com.laptopcontrol.app.ui.navigation
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -23,6 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -30,6 +37,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.laptopcontrol.app.R
 import com.laptopcontrol.app.ui.MainViewModel
 import com.laptopcontrol.app.ui.components.LaptopBottomNavBar
 import com.laptopcontrol.app.ui.components.LeashBackground
@@ -47,6 +55,8 @@ import com.laptopcontrol.app.ui.screens.unlock.UnlockScreen
 import com.laptopcontrol.app.ui.screens.welcome.WelcomePairingScreen
 import com.laptopcontrol.app.ui.theme.LeashCanvas
 import com.laptopcontrol.app.ui.theme.LeashInk
+import com.laptopcontrol.app.ui.theme.LeashMuted
+import com.laptopcontrol.app.ui.theme.StatusRed
 import kotlinx.coroutines.launch
 
 object Routes {
@@ -60,6 +70,8 @@ fun LaptopControlRoot(
     explicitStartScreen: String? = null,
     needsRelock: Boolean = false,
     onRelockHandled: () -> Unit = {},
+    onOpenSecuritySettings: () -> Unit = {},
+    onMinimizeApp: () -> Unit = {},
     onRequestSystemBiometric: ((actionTitle: String, onResult: (UnlockState) -> Unit) -> Unit)? = null,
     vm: MainViewModel = viewModel(),
 ) {
@@ -79,7 +91,8 @@ fun LaptopControlRoot(
                 modifier = Modifier
                     .size(72.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(LeashInk),
+                    .background(LeashInk)
+                    .clearAndSetSemantics {},
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -108,17 +121,26 @@ fun LaptopControlRoot(
         scope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
-    fun executePowerWithBiometric(action: PowerAction) {
+    fun requireAuthThen(title: String, cancelledMessage: String, onSuccess: () -> Unit) {
         val trigger = onRequestSystemBiometric
-        if (trigger != null && action != PowerAction.Lock) {
-            trigger("${action.verb} on ${uiState.laptop.name}") { result ->
-                if (result == UnlockState.Success) {
-                    vm.sendPowerAction(action, 0, ::showMessage)
-                } else {
-                    showMessage("Cancelled — no command sent")
-                }
+        if (trigger == null) {
+            showMessage("Device verification is unavailable")
+            return
+        }
+        trigger(title) { result ->
+            when (result) {
+                UnlockState.Success -> onSuccess()
+                UnlockState.NotEnrolled -> showMessage("Set up a screen lock in Android Settings first")
+                else -> showMessage(cancelledMessage)
             }
-        } else {
+        }
+    }
+
+    fun executePowerWithBiometric(action: PowerAction) {
+        requireAuthThen(
+            title = "${action.verb} on ${uiState.laptop.name}",
+            cancelledMessage = "Cancelled — no command sent",
+        ) {
             vm.sendPowerAction(action, 0, ::showMessage)
         }
     }
@@ -131,10 +153,16 @@ fun LaptopControlRoot(
         }
     }
 
-    // Re-lock after returning from background.
+    // Re-lock after returning from background, clearing the entire back stack (`SEC-13`).
     LaunchedEffect(needsRelock) {
-        if (needsRelock && currentRoute != Routes.Unlock && currentRoute != Routes.Welcome) {
-            navController.navigate(Routes.Unlock) { launchSingleTop = true }
+        if (needsRelock && loadedConfig.isPaired && currentRoute != Routes.Unlock && currentRoute != Routes.Welcome) {
+            vm.lockSession()
+            navController.navigate(Routes.Unlock) {
+                popUpTo(navController.graph.id) { inclusive = true }
+                launchSingleTop = true
+            }
+        }
+        if (needsRelock) {
             onRelockHandled()
         }
     }
@@ -149,13 +177,46 @@ fun LaptopControlRoot(
                         vm.retryAfterBiometric()
                     } else {
                         vm.clearBiometricReauth()
-                        showMessage("Fingerprint required to reach laptop")
+                        showMessage("Verification required to reach laptop")
                     }
                 }
             } else {
                 vm.clearBiometricReauth()
             }
         }
+    }
+
+    if (uiState.isKeyInvalidated) {
+        AlertDialog(
+            onDismissRequest = { vm.clearKeyInvalidated() },
+            containerColor = LeashCanvas,
+            title = { Text("Signing key invalidated", color = LeashInk) },
+            text = {
+                Text(
+                    text = "Your phone's biometrics or screen lock changed, so the Android Keystore signing key is no longer valid. Reset this phone and re-pair with your laptop.",
+                    color = LeashMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.unpairAndReset {
+                            navController.navigate(Routes.Welcome) {
+                                popUpTo(navController.graph.id) { inclusive = true }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusRed, contentColor = LeashCanvas),
+                ) {
+                    Text(stringResource(R.string.unpair_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.clearKeyInvalidated() }) {
+                    Text(stringResource(R.string.cancel), color = LeashInk)
+                }
+            },
+        )
     }
 
     LeashBackground {
@@ -205,6 +266,7 @@ fun LaptopControlRoot(
                         onCompletePairingAfterAuth = { rawQr, onDone ->
                             vm.pairWithQr(rawQr, onDone)
                         },
+                        onOpenSecuritySettings = onOpenSecuritySettings,
                         onPaired = {
                             navController.navigate(MainTab.Home.route) {
                                 popUpTo(Routes.Welcome) { inclusive = true }
@@ -213,6 +275,8 @@ fun LaptopControlRoot(
                     )
                 }
                 composable(Routes.Unlock) {
+                    // Block Back press from returning to any previously unlocked screen (`SEC-13`).
+                    BackHandler { onMinimizeApp() }
                     UnlockScreen(
                         onRequestSystemBiometric = onRequestSystemBiometric?.let { handler ->
                             { callback ->
@@ -220,13 +284,14 @@ fun LaptopControlRoot(
                                 handler("Unlock Leash", callback)
                             }
                         },
+                        onOpenSecuritySettings = onOpenSecuritySettings,
                         onUnlocked = {
                             if (loadedConfig.isPaired && loadedConfig.certFingerprint.isNotBlank()) {
                                 vm.hydrateCachedTelemetry(loadedConfig)
                                 vm.connectLive(loadedConfig, fromUnlock = true)
                             }
                             navController.navigate(MainTab.Home.route) {
-                                popUpTo(Routes.Unlock) { inclusive = true }
+                                popUpTo(navController.graph.id) { inclusive = true }
                             }
                         },
                     )
@@ -272,45 +337,35 @@ fun LaptopControlRoot(
                         onRefresh = { vm.refreshPhotos(silent = false) },
                         onSelectFilter = vm::setPhotoFilter,
                         onVerifyBeforeView = { photo, onAllowed ->
-                            val trigger = onRequestSystemBiometric
-                            if (trigger != null) {
-                                trigger("View photo (${photo.source.label})") { result ->
-                                    if (result == UnlockState.Success) {
-                                        onAllowed()
-                                    } else {
-                                        showMessage("Cancelled — verification required")
-                                    }
-                                }
-                            } else {
+                            requireAuthThen(
+                                title = "View photo (${photo.source.label})",
+                                cancelledMessage = "Cancelled — verification required",
+                            ) {
+                                vm.grantPhotoSessionAuth()
                                 onAllowed()
                             }
                         },
+                        onVerifyBeforeSave = { photo, onAllowed ->
+                            requireAuthThen(
+                                title = "Save photo to gallery (${photo.source.label})",
+                                cancelledMessage = "Cancelled — verification required to save",
+                                onSuccess = onAllowed,
+                            )
+                        },
                         onTakePhoto = {
-                            val trigger = onRequestSystemBiometric
-                            if (trigger != null) {
-                                trigger("Take a photo on ${uiState.laptop.name}") { result ->
-                                    if (result == UnlockState.Success) {
-                                        vm.takePhoto(::showMessage)
-                                    } else {
-                                        showMessage("Cancelled — verification required")
-                                    }
-                                }
-                            } else {
+                            requireAuthThen(
+                                title = "Take a photo on ${uiState.laptop.name}",
+                                cancelledMessage = "Cancelled — verification required",
+                            ) {
                                 vm.takePhoto(::showMessage)
                             }
                         },
                         onSavePhoto = { photo -> vm.savePhotoToGallery(photo, ::showMessage) },
                         onDeletePhotos = { ids ->
-                            val trigger = onRequestSystemBiometric
-                            if (trigger != null) {
-                                trigger("Delete ${if (ids.size == 1) "photo" else "${ids.size} photos"}") { result ->
-                                    if (result == UnlockState.Success) {
-                                        vm.deletePhotos(ids, ::showMessage)
-                                    } else {
-                                        showMessage("Delete cancelled")
-                                    }
-                                }
-                            } else {
+                            requireAuthThen(
+                                title = "Delete ${if (ids.size == 1) "photo" else "${ids.size} photos"}",
+                                cancelledMessage = "Delete cancelled",
+                            ) {
                                 vm.deletePhotos(ids, ::showMessage)
                             }
                         },
@@ -327,8 +382,13 @@ fun LaptopControlRoot(
                     SettingsScreen(
                         uiState = uiState,
                         onToggleNotifications = vm::setNotifications,
-                        onToggleWrongPasswordAlerts = vm::setWrongPasswordAlerts,
-                        onChangeRetention = vm::setRetentionDays,
+                        onUnpairConfirmed = {
+                            vm.unpairAndReset {
+                                navController.navigate(Routes.Welcome) {
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -352,16 +412,10 @@ fun LaptopControlRoot(
             onDismiss = { showTimedPowerSheet = false },
             onSchedule = { action, minutes ->
                 showTimedPowerSheet = false
-                val trigger = onRequestSystemBiometric
-                if (trigger != null) {
-                    trigger("Schedule ${action.title.lowercase()} in $minutes min") { result ->
-                        if (result == UnlockState.Success) {
-                            vm.sendPowerAction(action, minutes * 60, ::showMessage)
-                        } else {
-                            showMessage("Cancelled — no timer scheduled")
-                        }
-                    }
-                } else {
+                requireAuthThen(
+                    title = "Schedule ${action.title.lowercase()} in $minutes min",
+                    cancelledMessage = "Cancelled — no timer scheduled",
+                ) {
                     vm.sendPowerAction(action, minutes * 60, ::showMessage)
                 }
             },
