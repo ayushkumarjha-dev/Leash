@@ -137,7 +137,7 @@ export function HomePage({ navigate }: { navigate: (to: PageRoute) => void }) {
         <ReleaseShowcase priorityHero />
       </section>
 
-      {/* What's new in v2.1.0 */}
+      {/* What's new in v2.2.0 */}
       <section className="scroll-reveal space-y-6">
         <div className="space-y-1">
           <div className="leash-mono-upper text-xs font-medium text-[#5e5d59]">

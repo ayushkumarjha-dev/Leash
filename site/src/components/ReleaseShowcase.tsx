@@ -43,7 +43,7 @@ const SLIDES: ShowcaseSlide[] = [
     caption:
       "Real v2.1.0 Windows Terms capture (marked DRAFT FOR REVIEW) paired with the Android Device info preview showing your phone model and required checkbox.",
     laptopBadge: "Real Windows capture · Leash.exe v2.1.0",
-    phoneBadge: "Android v2.1.0 UI preview",
+    phoneBadge: "Android v2.2.0 UI preview",
   },
   {
     id: "relay",
@@ -52,7 +52,7 @@ const SLIDES: ShowcaseSlide[] = [
     caption:
       "Real v2.1.0 Cloudflare Relay + 6-digit Argon2id PIN capture alongside the Android fingerprint-gated pairing step.",
     laptopBadge: "Real Windows capture · Leash.exe v2.1.0",
-    phoneBadge: "Android v2.1.0 UI preview",
+    phoneBadge: "Android v2.2.0 UI preview",
   },
   {
     id: "dashboard",
@@ -60,8 +60,8 @@ const SLIDES: ShowcaseSlide[] = [
     title: "Calm live status with power controls and honest sensors.",
     caption:
       "One paired phone per laptop — no revoke or extra-device routes. On Android, Restart and Shutdown require press-and-hold.",
-    laptopBadge: "Windows v2.1.0 UI preview",
-    phoneBadge: "Android v2.1.0 UI preview",
+    laptopBadge: "Windows v2.2.0 UI preview",
+    phoneBadge: "Android v2.2.0 UI preview",
   },
   {
     id: "camera",
@@ -70,7 +70,7 @@ const SLIDES: ShowcaseSlide[] = [
     caption:
       "Real v2.1.0 Leash-Setup.exe capture showing the Already installed / Uninstall dialog, plus the Android Camera gallery preview with Pending delete queue.",
     laptopBadge: "Real Windows capture · Leash-Setup.exe",
-    phoneBadge: "Android v2.1.0 UI preview",
+    phoneBadge: "Android v2.2.0 UI preview",
   },
 ];
 
@@ -144,7 +144,7 @@ export function ReleaseShowcase({ priorityHero = false }: { priorityHero?: boole
       >
         {/* Controls bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#dedcd1] pb-4">
-          <div role="tablist" aria-label="v2.1.0 screen showcase" className="flex flex-wrap gap-1.5">
+          <div role="tablist" aria-label="v2.2.0 screen showcase" className="flex flex-wrap gap-1.5">
             {SLIDES.map((s, idx) => {
               const selected = idx === activeIndex;
               return (
@@ -310,7 +310,7 @@ export function ReleaseShowcase({ priorityHero = false }: { priorityHero?: boole
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5e5d59]">
                 <span>{slide.laptopBadge}</span>
-                <span className="leash-mono-upper">V2.1.0</span>
+                <span className="leash-mono-upper">V2.2.0</span>
               </div>
             </div>
 
@@ -353,7 +353,7 @@ function LaptopDashboardPreview({
   return (
     <div
       role="img"
-      aria-label="Illustrative Windows v2.1.0 desktop dashboard preview showing Service running status, paired Android phone online over TLS-encrypted cloud relay, one-phone-only policy note, and a 60-second rotating pairing code ring."
+      aria-label="Illustrative Windows v2.2.0 desktop dashboard preview showing Service running status, paired Android phone online over E2EE v1 cloud relay, one-phone-only policy note, and a 60-second rotating pairing code ring."
       className="p-5 sm:p-6 space-y-4 bg-[#faf9f5]"
     >
       <div aria-hidden="true" className="space-y-4">
@@ -437,7 +437,7 @@ function PhoneDeviceInfoPreview() {
   return (
     <div
       role="img"
-      aria-label="Illustrative Android v2.1.0 Device info onboarding preview showing device model, Android version, Keystore note, power and camera disclosures, confirmation checkbox, and Continue to scanner button."
+      aria-label="Illustrative Android v2.2.0 Device info onboarding preview showing device model, Android version, Keystore note, power and camera disclosures, confirmation checkbox, and Continue to scanner button."
       className="p-1"
     >
       <div aria-hidden="true" className="space-y-3">
@@ -502,7 +502,7 @@ function PhoneUnlockPreview({ qrCountdown }: { qrCountdown: number }) {
   return (
     <div
       role="img"
-      aria-label="Illustrative Android v2.1.0 biometric unlock preview showing fingerprint gate that hides laptop name and telemetry until fingerprint or screen-lock verification succeeds."
+      aria-label="Illustrative Android v2.2.0 biometric unlock preview showing fingerprint gate that hides laptop name and telemetry until fingerprint or screen-lock verification succeeds."
       className="h-full p-1"
     >
       <div aria-hidden="true" className="flex h-full flex-col justify-between gap-4">
@@ -536,7 +536,7 @@ function PhoneDashboardPreview() {
   return (
     <div
       role="img"
-      aria-label="Illustrative Android v2.1.0 dashboard preview showing Online and Cloud relay badges, CPU, RAM, Battery, and Temperature tiles, Lock, Sleep, Restart, and Shutdown controls, Timer button, and bottom navigation tabs."
+      aria-label="Illustrative Android v2.2.0 dashboard preview showing Online and Cloud relay badges, CPU, RAM, Battery, and Temperature tiles, Lock, Sleep, Restart, and Shutdown controls, Timer button, and bottom navigation tabs."
       className="p-1"
     >
       <div aria-hidden="true" className="space-y-2.5">
@@ -629,7 +629,7 @@ function PhoneCameraPreview() {
   return (
     <div
       role="img"
-      aria-label="Illustrative Android v2.1.0 Camera gallery preview showing Take photo button, All, Manual, and Wrong pass filter chips, latest snapshot card, offline Pending delete badge, and wrong password alert thumbnail."
+      aria-label="Illustrative Android v2.2.0 Camera gallery preview showing Take photo button, All, Manual, and Wrong pass filter chips, latest snapshot card, offline Pending delete badge, and wrong password alert thumbnail."
       className="p-1"
     >
       <div aria-hidden="true" className="space-y-2.5">
