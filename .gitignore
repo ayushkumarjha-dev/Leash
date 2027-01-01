@@ -3,10 +3,13 @@ android/.gradle/
 android/build/
 android/*/build/
 android/local.properties
+android/keystore.properties
 android/.idea/
 android/*.iml
 android/*.keystore
 android/*.jks
+*.keystore
+*.jks
 *.apk
 *.aab
 

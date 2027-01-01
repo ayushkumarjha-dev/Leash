@@ -80,7 +80,7 @@ export function DownloadPage() {
         <p className="max-w-2xl rounded-xl border border-[#7a7970] bg-[#f5f4ed] px-4 py-3 text-xs text-[#30302e] leading-relaxed">
           <strong className="text-[#141413]">Release verification &amp; signing status:</strong>{" "}
           Published checksums and file sizes below apply to the tagged GitHub Release{" "}
-          <code className="text-[#141413]">{RELEASE_VERSION}</code> assets. Windows binaries are currently unsigned and the Android APK is debug-signed; Authenticode code signing and release keystore signing are on the roadmap.
+          <code className="text-[#141413]">{RELEASE_VERSION}</code> assets. The Android APK is release-signed and R8-minified; Windows binaries are currently unsigned (Authenticode code signing is on the roadmap).
         </p>
       </section>
 
@@ -174,7 +174,7 @@ export function DownloadPage() {
               />
             </div>
             <p className="text-sm text-[#5e5d59] leading-relaxed">
-              Native Kotlin &amp; Jetpack Compose app with device-info consent, full-screen QR scanner with torch, fingerprint unlock, cached telemetry timestamps, swipe/pinch-zoom Camera gallery, and offline Pending delete queue. Currently debug-signed.
+              Native Kotlin &amp; Jetpack Compose app (release-signed &amp; R8-minified) with Keystore-encrypted preferences, fail-closed biometrics, FLAG_SECURE, manual pairing-link fallback, E2EE v1 relay support, swipe/pinch-zoom Camera gallery, and offline Pending delete queue.
             </p>
             <div className="border-t border-[#dedcd1] pt-3 space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -237,7 +237,7 @@ export function DownloadPage() {
         <div className="flex items-center justify-between flex-wrap gap-2 border-b border-[#dedcd1] pb-3">
           <h2 className="text-base font-semibold text-[#141413]">Highlights in {RELEASE_VERSION}</h2>
           <a
-            href="https://github.com/ayushkumarjha-dev/Leash/releases/tag/v2.1.0"
+            href="https://github.com/ayushkumarjha-dev/Leash/releases/tag/v2.2.0"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex min-h-[24px] items-center py-1 text-xs font-medium text-[#141413] hover:underline"
@@ -248,16 +248,16 @@ export function DownloadPage() {
         </div>
         <div className="grid gap-4 md:grid-cols-2 text-xs text-[#5e5d59] leading-relaxed">
           <ul className="list-disc pl-5 space-y-1.5">
-            <li>Proper Start Menu &amp; Desktop app entry (search “Leash”, not an .exe)</li>
-            <li>Multi-resolution Leash icon and PE metadata embedded in all binaries</li>
-            <li>Scrollable draft Terms, live Cloudflare relay check, and Argon2id 6-digit PIN</li>
-            <li>Complete Uninstall deletes service, shortcuts, secrets, and encrypted photos</li>
+            <li>End-to-end encryption v1 over Cloudflare relay (ephemeral P-256 ECDH + AES-256-GCM)</li>
+            <li>Fail-closed RELAY_TOKEN (&gt;=32 chars), per-device room isolation &amp; non-evicting /relay/probe</li>
+            <li>Protected ProgramData DACLs, DPAPI-wrapped secrets, and server-side X-Unlock-Token IPC</li>
+            <li>De-elevated helper launch, scoped firewall rules &amp; System32 executable resolution</li>
           </ul>
           <ul className="list-disc pl-5 space-y-1.5">
-            <li>60-second auto-rotating QR codes invalidating old tokens immediately</li>
-            <li>One-phone-only backend lock (409 ALREADY_PAIRED, 403 ONE_PHONE_ONLY)</li>
-            <li>Android fingerprint-only lock screen &amp; timestamped cached dashboard values</li>
-            <li>Date-grouped Camera gallery, swipe/zoom viewer &amp; offline Pending delete queue</li>
+            <li>Release-signed, R8-minified Android APK with FLAG_SECURE &amp; encrypted DataStore</li>
+            <li>Fail-closed biometric unlock, re-lock back-stack protection &amp; strict QR/link parsing</li>
+            <li>Fixed laptopcontrol://pair? QR &amp; manual pairing fallback with direct port support</li>
+            <li>WCAG 2.2 AA contrast tokens (#7A7970), UIA labels &amp; accessible hold-to-confirm</li>
           </ul>
         </div>
       </section>

@@ -3,15 +3,15 @@ import type { LightboxImage } from "./ImageLightbox";
 
 export type PageRoute = "/" | "/features" | "/guide" | "/download" | "/faq";
 
-export const RELEASE_VERSION = "v2.1.0";
+export const RELEASE_VERSION = "v2.2.0";
 export const WINDOWS_DOWNLOAD_URL =
-  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Setup.exe";
+  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.2.0/Leash-Setup.exe";
 export const ANDROID_DOWNLOAD_URL =
-  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.1.0/Leash-Android.apk";
-export const WINDOWS_SIZE = "24.48 MB";
-export const ANDROID_SIZE = "41.72 MB";
-export const WINDOWS_SHA256 = "1CB188DF0AC08040956D6F94328B979393B6818AED683B9D8F130995454CC4A0";
-export const ANDROID_SHA256 = "7CDF6FD434FF406DDB11E4D65566AFEEE49890ED9925C3F7AE0321397C0211EA";
+  "https://github.com/ayushkumarjha-dev/Leash/releases/download/v2.2.0/Leash-Android.apk";
+export const WINDOWS_SIZE = "25.54 MB";
+export const ANDROID_SIZE = "24.51 MB";
+export const WINDOWS_SHA256 = "81FFB42D2298EF7E7B091EDF1A745BAD8C37607A6EF39FA1AFBCD9D451092D8F";
+export const ANDROID_SHA256 = "3341954AEE03A81A5B588A1456B3936BBAEC5096535389B02C87E99ED676C171";
 
 export const ROUTE_TITLES: Record<PageRoute, string> = {
   "/": "Leash: Laptop Control — Your laptop, in your hand.",

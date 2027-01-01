@@ -247,7 +247,7 @@ export function HomePage({ navigate }: { navigate: (to: PageRoute) => void }) {
               to: "/download" as PageRoute,
               eyebrow: "RELEASES",
               title: "Downloads & SHA-256",
-              body: "Direct v2.1.0 downloads with one-click SHA-256 copy and changelog details.",
+              body: "Direct v2.2.0 downloads with one-click SHA-256 copy and changelog details.",
             },
             {
               to: "/faq" as PageRoute,

@@ -8,7 +8,7 @@ const FAQS = [
   },
   {
     q: "Can the Cloudflare relay token control my laptop?",
-    a: "No. RELAY_TOKEN only authenticates the outbound WSS tunnel between your laptop and your Cloudflare Worker. Every actual command (Lock, Sleep, Restart, Shutdown, Camera) must be signed by your paired phone's Android Keystore ECDSA P-256 key (hardware-backed when supported by your device) and verified against replay nonces. In v2.1.0, relay transport uses hop-by-hop TLS (WSS) rather than app-layer end-to-end encryption (planned for v2.2), so host only your own Worker.",
+    a: "No. RELAY_TOKEN only authenticates the outbound WSS tunnel between your laptop and your Cloudflare Worker (mandatory, >=32 chars, fail-closed). Starting in v2.2.0, relay traffic is also wrapped in application-layer E2EE v1 (ephemeral P-256 ECDH + HMAC-SHA256 HKDF + AES-256-GCM, plus encrypted telemetry), and plaintext POST /pair over relay is rejected with 403 E2EE_REQUIRED. Every command must still be signed by your paired phone's Android Keystore ECDSA P-256 key (hardware-backed when supported).",
   },
   {
     q: "Can I pair more than one phone or revoke my phone from the dashboard?",
@@ -32,7 +32,7 @@ const FAQS = [
   },
   {
     q: "What are the current limitations?",
-    a: "A sleeping or powered-off laptop cannot receive commands; Windows may block camera access and toast notifications while the lock screen or Focus Assist is active; some laptop motherboards do not expose CPU temperature sensors; relay traffic uses hop-by-hop TLS (WSS) until app-layer E2EE ships in v2.2; and the Terms text is marked DRAFT FOR REVIEW.",
+    a: "A sleeping or powered-off laptop cannot receive commands; Windows may block camera access and toast notifications while the lock screen or Focus Assist is active; some laptop motherboards do not expose CPU temperature sensors; Windows binaries are currently unsigned; and the Terms text is marked DRAFT FOR REVIEW.",
   },
 ];
 

@@ -149,7 +149,7 @@ export function FeaturesPage({ navigate }: { navigate: (to: PageRoute) => void }
               Cloudflare Worker
             </div>
             <p className="text-xs text-[#30302e]">
-              Durable Object relay over outbound WSS (hop-by-hop TLS in {RELEASE_VERSION}; app-layer E2EE planned for v2.2). RELAY_TOKEN alone cannot forge signed commands.
+              Durable Object relay over outbound WSS with application-layer E2EE v1 (ephemeral P-256 ECDH + AES-256-GCM) and mandatory RELAY_TOKEN (&gt;=32 chars). RELAY_TOKEN alone cannot forge signed commands.
             </p>
           </div>
 

@@ -381,7 +381,7 @@ fun WelcomePairingScreen(
                             val parsed = QrPayloadParser.parse(trimmed)
                             if (parsed == null) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                manualError = "That pairing code is invalid. Paste the full lc://pair? link from your laptop (including full 32-byte fingerprint and valid HTTPS relay URL if present)."
+                                manualError = "That pairing code is invalid. Paste the full laptopcontrol://pair? link from your laptop (including full 32-byte fingerprint and valid HTTPS relay URL if present)."
                             } else {
                                 pendingRawQr = trimmed
                                 manualError = null

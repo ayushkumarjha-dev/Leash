@@ -18,7 +18,7 @@
     <string name="lockout_temp_body">Wait %1$d seconds, then try again or use your phone screen lock.</string>
     <string name="lockout_permanent_body">Biometric unlock is locked. Unlock your device with your PIN, pattern, or password in Android Settings, then try again.</string>
     <string name="manual_pairing_button">Enter pairing code manually</string>
-    <string name="manual_pairing_hint">lc://pair?host=…</string>
+    <string name="manual_pairing_hint">laptopcontrol://pair?host=…</string>
     <string name="qr_viewfinder_desc">Camera viewfinder for laptop pairing QR code</string>
     <string name="qr_invalid_feedback">That QR code is not a valid Leash pairing code.</string>
     <string name="unpair_button">Unpair and reset this phone</string>

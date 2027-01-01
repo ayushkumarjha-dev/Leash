@@ -42,6 +42,30 @@ class QrPayloadParserTest {
     }
 
     @Test
+    fun parsesExactAgentServiceLaptopControlUri() {
+        val ek = generateP256SpkiB64Url()
+        val encodedFp = validFp.replace(":", "%3A")
+        val uri = "laptopcontrol://pair?host=192.168.1.5&port=8443&fp=$encodedFp" +
+            "&token=$validToken&name=MRXPLOIT%20PC" +
+            "&relay=https%3A%2F%2Flaptopcontrol-relay.ayushkrjha85.workers.dev" +
+            "&room=0123456789abcdef0123456789abcdef&ek=$ek"
+        val parsed = QrPayloadParser.parse(uri)
+        assertNotNull(parsed)
+        assertEquals("192.168.1.5", parsed?.host)
+        assertEquals(8443, parsed?.port)
+        assertEquals(validFp, parsed?.fingerprintSha256)
+        assertEquals(validToken, parsed?.token)
+        assertEquals("https://laptopcontrol-relay.ayushkrjha85.workers.dev", parsed?.relayUrl)
+        assertEquals("0123456789abcdef0123456789abcdef", parsed?.roomId)
+        assertEquals(ek, parsed?.e2eePublicKeyB64)
+        assertNull(
+            QrPayloadParser.parse(
+                "laptopcontrol://pair?host=192.168.1.5&port=99999&fp=$encodedFp&token=$validToken",
+            ),
+        )
+    }
+
+    @Test
     fun acceptsRaw64HexAndDashSeparatedFingerprint() {
         val rawHex = validFp.replace(":", "").lowercase()
         val dashed = validFp.replace(":", "-")

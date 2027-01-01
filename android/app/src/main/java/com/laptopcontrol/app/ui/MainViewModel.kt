@@ -435,8 +435,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val roomId = payload.roomId.orEmpty()
                     val e2eeKey = payload.e2eePublicKeyB64.orEmpty()
 
+                    val hasExplicitPort = if (payload.host.startsWith("[")) {
+                        payload.host.contains("]:")
+                    } else {
+                        payload.host.contains(':')
+                    }
+                    val qrLocal = if (hasExplicitPort) {
+                        payload.host
+                    } else {
+                        "${payload.host}:${payload.port ?: 8443}"
+                    }
                     val endpoint = ConnectionManager.resolveForPairing(
-                        localAddress = "",
+                        localAddress = qrLocal,
                         remoteUrl = relayUrl,
                         pinnedClient = pinned,
                         roomId = roomId.ifBlank { null },

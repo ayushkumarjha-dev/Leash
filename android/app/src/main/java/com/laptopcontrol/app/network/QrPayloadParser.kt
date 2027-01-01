@@ -12,6 +12,7 @@ data class PairingPayload(
     val host: String,
     val token: String,
     val fingerprintSha256: String,
+    val port: Int? = null,
     val relayUrl: String? = null,
     val roomId: String? = null,
     val e2eePublicKeyB64: String? = null,
@@ -19,7 +20,8 @@ data class PairingPayload(
 
 /**
  * Strictly parses and validates the one-time QR payload emitted by Leash agent-service / agent-helper:
- * `lc://pair?host=<HOST>&token=<HEX_TOKEN>&fp=<SHA256_FP>[&relay=<HTTPS_URL>][&room=<ID>][&ek=<B64URL_SPKI_P256>]`
+ * `laptopcontrol://pair?host=<HOST>&port=<PORT>&fp=<SHA256_FP>&token=<HEX_TOKEN>[&name=<NAME>][&relay=<HTTPS_URL>][&room=<ID>][&ek=<B64URL_SPKI_P256>]`
+ * (also accepts legacy `lc://pair?` prefix).
  *
  * Hardening guarantees (`SEC-15`):
  * - Caps length at 1024 characters
@@ -32,7 +34,7 @@ data class PairingPayload(
 object QrPayloadParser {
     const val MAX_QR_LENGTH = 1024
 
-    private val SCHEME_PREFIX = "lc://pair?"
+    private val SCHEME_PREFIXES = listOf("laptopcontrol://pair?", "lc://pair?")
     private val TOKEN_REGEX = Regex("^[0-9A-Fa-f]{16,128}$")
     private val ROOM_REGEX = Regex("^[A-Za-z0-9_-]{8,64}$")
     private val FP_RAW_HEX_REGEX = Regex("^[0-9A-Fa-f]{64}$")
@@ -52,15 +54,25 @@ object QrPayloadParser {
     private fun parseStrict(raw: String): PairingPayload? {
         if (raw.isEmpty() || raw.length > MAX_QR_LENGTH) return null
         if (raw.any { it.isWhitespace() || it.isISOControl() || it == '#' }) return null
-        if (!raw.startsWith(SCHEME_PREFIX, ignoreCase = true)) return null
+        val matchedPrefix = SCHEME_PREFIXES.firstOrNull { raw.startsWith(it, ignoreCase = true) }
+            ?: return null
 
-        val query = raw.substring(SCHEME_PREFIX.length)
+        val query = raw.substring(matchedPrefix.length)
         if (query.isEmpty()) return null
 
         val params = parseQueryStrict(query) ?: return null
         val host = params["host"]?.takeIf { isValidHost(it) } ?: return null
         val token = params["token"]?.takeIf { TOKEN_REGEX.matches(it) } ?: return null
         val fp = params["fp"]?.let(::normalizeAndValidateFingerprint) ?: return null
+
+        val port = if (params.containsKey("port")) {
+            val rawPort = params["port"] ?: return null
+            val parsedPort = rawPort.toIntOrNull() ?: return null
+            if (!validatePort(parsedPort)) return null
+            parsedPort
+        } else {
+            null
+        }
 
         val relay = if (params.containsKey("relay")) {
             val rawRelay = params["relay"] ?: return null
@@ -90,6 +102,7 @@ object QrPayloadParser {
             host = host,
             token = token.uppercase(Locale.US),
             fingerprintSha256 = fp,
+            port = port,
             relayUrl = relay,
             roomId = roomId,
             e2eePublicKeyB64 = ek,
